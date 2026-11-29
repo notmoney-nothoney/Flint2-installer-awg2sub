@@ -1,17 +1,25 @@
 #!/bin/sh
 # =============================================================================
-# setup_native_awg.sh v9.1
+# setup_native_awg.sh v9.2
 # AmneziaWG (netifd proto) + native Mihomo, GL-MT6000 (OpenWrt 21.02)
 #
-# Изменения vs v9.0:
-#   - Добавлен маршрут к LAN в table 200 (mihomo_rt_lan), чтобы трафик из
-#     awg0 к локальным устройствам (192.168.x.x) шёл напрямую через br-lan,
-#     а не уходил в utun к mihomo. Подсеть вычисляется из network.lan.ipaddr.
-#   - В cleanup и self-check учтён новый маршрут.
+# Изменения vs v9.1:
+#   - Подсеть AWG вынесена в переменные вверху файла (AWG_SRV_IP / AWG_CLI_IP).
+#   - Дефолт: 10.66.0.0/24 (штатный WG GL.iNet уже занял 10.1.0.0/24).
+#   - Переопределение из окружения:
+#       AWG_SRV_IP=10.77.0.1 AWG_CLI_IP=10.77.0.2 sh $0 "URL" --auto
+#   - LAN-маршрут в table 200 (mihomo_rt_lan), как в v9.1.
 # =============================================================================
 
 SUB_URL="$1"
 AUTO_MODE="$2"
+
+# --- Подсеть AWG (измените здесь, если нужно) --------------------------------
+AWG_SRV_IP="${AWG_SRV_IP:-10.66.0.1}"       # IP сервера awg0
+AWG_CLI_IP="${AWG_CLI_IP:-10.66.0.2}"       # IP клиента (телефон/mihomo)
+AWG_SRV_CIDR="${AWG_SRV_CIDR:-${AWG_SRV_IP}/24}"
+AWG_CLI_CIDR="${AWG_CLI_CIDR:-${AWG_CLI_IP}/32}"
+# -----------------------------------------------------------------------------
 
 MIHOMO_DIR="/etc/mihomo"
 AWG_DIR="/etc/amnezia"
@@ -48,7 +56,6 @@ modprobe amneziawg 2>/dev/null || true
 sleep 1
 lsmod | grep -q amneziawg && echo "  module:   loaded" || echo "  module:   WARN not loaded"
 
-# Удаляем старый конфликтующий init.d/amneziawg
 if [ -f /etc/init.d/amneziawg ]; then
     /etc/init.d/amneziawg stop  2>/dev/null
     /etc/init.d/amneziawg disable 2>/dev/null
@@ -61,8 +68,8 @@ WAN_IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
 [ -z "$WAN_IFACE" ] && WAN_IFACE=$(uci -q get network.wan.device || echo "pppoe-wan")
 echo "  LAN IP:   $LAN_IP"
 echo "  WAN iface:$WAN_IFACE"
+echo "  AWG srv:  $AWG_SRV_CIDR  (клиент $AWG_CLI_CIDR)"
 
-# Проверка, что порт свободен
 if netstat -lnup 2>/dev/null | grep -q ":${WGS_PORT}\b"; then
     echo "ERROR: порт ${WGS_PORT}/udp уже занят:"
     netstat -lnup | grep ":${WGS_PORT}\b"
@@ -87,7 +94,7 @@ CLI_PUB=$(echo "$CLI_PRIV" | timeout 10 $AWG_BIN pubkey)
 cat > "$AWG_DIR/awg0.conf" << EOF
 [Interface]
 PrivateKey = $SRV_PRIV
-Address = 10.1.0.1/24
+Address = $AWG_SRV_CIDR
 ListenPort = $WGS_PORT
 Jc = $AWG_JC
 Jmin = $AWG_JMIN
@@ -101,10 +108,10 @@ H4 = $AWG_H4
 
 [Peer]
 PublicKey = $CLI_PUB
-AllowedIPs = 10.1.1.2/32
+AllowedIPs = $AWG_CLI_CIDR
 PersistentKeepalive = 25
 EOF
-echo "  reference: $AWG_DIR/awg0.conf"
+echo "  reference: $AWG_DIR/awg0.conf (srv $AWG_SRV_CIDR, cli $AWG_CLI_CIDR)"
 
 # =============================================================================
 echo "[4/10] Bringing up awg0 via netifd (proto 'amneziawg')..."
@@ -120,7 +127,7 @@ uci set network.awg0='interface'
 uci set network.awg0.proto='amneziawg'
 uci set network.awg0.private_key="$SRV_PRIV"
 uci set network.awg0.listen_port="$WGS_PORT"
-uci set network.awg0.addresses='10.1.0.1/24'
+uci set network.awg0.addresses="$AWG_SRV_CIDR"
 uci set network.awg0.awg_jc="$AWG_JC"
 uci set network.awg0.awg_jmin="$AWG_JMIN"
 uci set network.awg0.awg_jmax="$AWG_JMAX"
@@ -133,7 +140,7 @@ uci set network.awg0.awg_h4="$AWG_H4"
 
 uci set network.awg0_client='amneziawg_awg0'
 uci set network.awg0_client.public_key="$CLI_PUB"
-uci set network.awg0_client.allowed_ips='10.1.1.2/32'
+uci set network.awg0_client.allowed_ips="$AWG_CLI_CIDR"
 uci set network.awg0_client.persistent_keepalive='25'
 uci set network.awg0_client.route_allowed_ips='1'
 
@@ -141,10 +148,12 @@ uci commit network
 ifup "$AWG_IFACE"
 sleep 3
 
-if ! awg show "$AWG_IFACE" 2>/dev/null | grep -q '10.1.1.2'; then
-    echo "  ERROR: peer not registered"; awg show "$AWG_IFACE"; exit 1
+if ! awg show "$AWG_IFACE" 2>/dev/null | grep -qF "$AWG_CLI_IP"; then
+    echo "  ERROR: peer $AWG_CLI_IP not registered"
+    awg show "$AWG_IFACE"
+    exit 1
 fi
-echo "  $AWG_IFACE: UP (peer $CLI_PUB)"
+echo "  $AWG_IFACE: UP (peer $AWG_CLI_CIDR)"
 pause_step "awg0 up"
 
 # =============================================================================
@@ -161,7 +170,7 @@ uci set wireguard.group_9901.group_name='AWG Clients'
 uci set wireguard.peer_9901='peers'
 uci set wireguard.peer_9901.group_id='9901'
 uci set wireguard.peer_9901.name='phone'
-uci set wireguard.peer_9901.address_v4='10.1.1.2/32'
+uci set wireguard.peer_9901.address_v4="$AWG_CLI_CIDR"
 uci set wireguard.peer_9901.private_key="$CLI_PRIV"
 uci set wireguard.peer_9901.public_key="$SRV_PUB"
 uci set wireguard.peer_9901.end_point="${LAN_IP}:${WGS_PORT}"
@@ -184,11 +193,11 @@ uci set wireguard.peer_9901.h3="$AWG_H3"
 uci set wireguard.peer_9901.h4="$AWG_H4"
 for p in s3 s4 i1 i2 i3 i4 i5; do uci -q delete "wireguard.peer_9901.$p"; done
 uci commit wireguard
-echo "  UI profile 'phone' → Endpoint ${LAN_IP}:${WGS_PORT}"
+echo "  UI profile 'phone' → Address $AWG_CLI_CIDR, Endpoint ${LAN_IP}:${WGS_PORT}"
 
 cat > "$AWG_DIR/phone.conf" << PHONE
 [Interface]
-Address = 10.1.1.2/32
+Address = $AWG_CLI_CIDR
 PrivateKey = $CLI_PRIV
 DNS = 1.1.1.1
 MTU = 1340
@@ -351,7 +360,6 @@ echo "  hotplug:  /etc/hotplug.d/iface/50-awg0-rule"
 # =============================================================================
 echo "[8/10] Routing & firewall..."
 # =============================================================================
-# LAN-подсеть для маршрута в table 200 (динамически из LAN_IP)
 LAN_PREFIX=$(echo "$LAN_IP" | awk -F. '{print $1"."$2"."$3}')
 LAN_SUBNET="${LAN_PREFIX}.0/24"
 echo "  LAN subnet: $LAN_SUBNET"
@@ -367,11 +375,11 @@ uci set network.utun.auto='0'
 
 uci set network.mihomo_rt_peer_main='route'
 uci set network.mihomo_rt_peer_main.interface="$AWG_IFACE"
-uci set network.mihomo_rt_peer_main.target='10.1.1.2/32'
+uci set network.mihomo_rt_peer_main.target="$AWG_CLI_CIDR"
 
 uci set network.mihomo_rt_peer_200='route'
 uci set network.mihomo_rt_peer_200.interface="$AWG_IFACE"
-uci set network.mihomo_rt_peer_200.target='10.1.1.2/32'
+uci set network.mihomo_rt_peer_200.target="$AWG_CLI_CIDR"
 uci set network.mihomo_rt_peer_200.table='200'
 
 uci set network.mihomo_rt_utun='route'
@@ -379,7 +387,6 @@ uci set network.mihomo_rt_utun.interface='utun'
 uci set network.mihomo_rt_utun.target='0.0.0.0/0'
 uci set network.mihomo_rt_utun.table='200'
 
-# LAN-маршрут: чтобы трафик из awg0 к 192.168.0.x шёл через br-lan, а не utun
 uci set network.mihomo_rt_lan='route'
 uci set network.mihomo_rt_lan.interface='lan'
 uci set network.mihomo_rt_lan.target="$LAN_SUBNET"
@@ -387,7 +394,6 @@ uci set network.mihomo_rt_lan.table='200'
 
 uci commit network
 
-# Firewall
 for s in awg0 utun mihomo_fwd_wan mihomo_fwd_utun mihomo_fwd_ret mihomo_dns_udp mihomo_dns_tcp mihomo_lan_access; do
     uci -q delete "firewall.$s"
 done
@@ -510,6 +516,7 @@ done
 
 echo ""
 echo "=== Self-check ==="
+echo "  AWG subnet:     srv=$AWG_SRV_CIDR  cli=$AWG_CLI_CIDR"
 echo "  kmod amneziawg: $(lsmod | grep -q amneziawg && echo LOADED || echo NOT)"
 echo "  $AWG_IFACE:      $(ip link show $AWG_IFACE 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
 echo "  listen port:    $(awg show $AWG_IFACE 2>/dev/null | awk '/listening port:/{print $3}')"
@@ -535,10 +542,11 @@ echo "  proxy IP:       $PROXY_IP"
 
 echo ""
 echo "============================================================"
-echo "  SETUP COMPLETE (v9.1)"
+echo "  SETUP COMPLETE (v9.2)"
 echo "============================================================"
 echo "  WebUI:          http://${LAN_IP}:9090/ui/"
 echo "  Proxy test:     curl -x http://127.0.0.1:7890 https://api.ipify.org"
+echo "  AWG subnet:     srv $AWG_SRV_CIDR, cli $AWG_CLI_CIDR"
 echo "  Phone (LAN):    $AWG_DIR/phone.conf      → ${LAN_IP}:${WGS_PORT}"
 echo "  Phone (WAN):    $AWG_DIR/phone-wan.conf  → ${WAN_IP_TMP:-<WAN>}:${WGS_PORT}"
 echo "  LAN via AWG:    ${LAN_SUBNET} → br-lan (table 200)"
