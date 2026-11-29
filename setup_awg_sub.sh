@@ -1,17 +1,17 @@
 #!/bin/sh
 # =============================================================================
-# setup_mihomo_clean.sh v3.2
-# Fixes vs v3.1:
-#   - wait_ubus at start (no hang if ubus dead)
-#   - timeout 20 around ifup / wireguard_server start
-#   - awg showconf once with timeout, not in loop
-#   - obfuscation params only if wgserver UP
-#   - skip ifup if wgserver already UP
+# setup_native.sh v6.0 (Native Edition, no Docker)
+# Нативная установка amneziawg-go и mihomo для GL.iNet GL-MT6000 (OpenWrt 21.02)
+# Управление сервисами через procd. Без Docker.
 # =============================================================================
 
 SUB_URL="$1"
 AUTO_MODE="$2"
 MIHOMO_DIR="/etc/mihomo"
+AWG_DIR="/etc/amnezia"
+AWG_IFACE="awg0"
+WGS_PORT="51820"
+ARCH=$(uname -m) # Ожидается aarch64
 
 [ -z "$SUB_URL" ] && { echo "Usage: sh $0 \"<SUB_URL>\" [--auto]"; exit 1; }
 
@@ -22,115 +22,153 @@ pause_step() {
 }
 
 # =============================================================================
-echo "[1/9] Checking environment (ubus, tools)..."
+echo "[1/9] Installing dependencies & AmneziaWG packages..."
 # =============================================================================
+opkg update
+# Базовые утилиты. kmod-tun нужен для TUN-интерфейса Mihomo.
+opkg install curl ca-bundle coreutils-nohup kmod-tun jq
 
-# Ждём ubus (netifd/procd могут быть в переходном состоянии)
+# --- Установка AmneziaWG ---
+# В стандартном репозитории пакетов нет. Используем скрипт от сообщества,
+# который сам подбирает пакеты под архитектуру и версию OpenWrt.
+# Источник: https://github.com/Slava-Shchipunov/awg-openwrt
+echo "  Installing AmneziaWG packages via community script..."
+if ! wget -qO- https://raw.githubusercontent.com/Slava-Shchipunov/awg-openwrt/refs/heads/master/amneziawg-install.sh | sh; then
+    echo "ERROR: AmneziaWG installation script failed. Check internet connection."
+    exit 1
+fi
+echo "  AmneziaWG packages installed."
+
+# Проверяем наличие бинарников
+AWG_BIN=$(command -v awg || command -v wg)
+[ -z "$AWG_BIN" ] && { echo "ERROR: awg/wg binary not found after installation."; exit 1; }
+echo "  awg tools: OK ($AWG_BIN)"
+
+# --- Проверка окружения ---
 UBUS_OK=0
 i=0
 while [ $i -lt 20 ]; do
     ubus list >/dev/null 2>&1 && { UBUS_OK=1; break; }
     sleep 1; i=$((i+1))
 done
-if [ "$UBUS_OK" != "1" ]; then
-    echo ""
-    echo "ERROR: ubus is not responding (netifd/procd dead)."
-    echo "       After uninstall, REBOOT the router, then re-run this script."
-    echo "       Continuing will hang on ifup/uci commit."
-    exit 1
-fi
-echo "  ubus:      OK"
+[ "$UBUS_OK" != "1" ] && { echo "ERROR: ubus not responding. Reboot required."; exit 1; }
 
-AWG_BIN=$(command -v awg || command -v wg)
-[ -z "$AWG_BIN" ] && { echo "ERROR: awg/wg not found"; exit 1; }
-
-LAN_IP=$(uci -q get network.lan.ipaddr || echo "192.168.0.1")
+LAN_IP=$(uci -q get network.lan.ipaddr || echo "192.168.8.1")
 WAN_IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
 [ -z "$WAN_IFACE" ] && WAN_IFACE=$(uci -q get network.wan.device || echo "pppoe-wan")
-
 echo "  LAN IP:    $LAN_IP"
 echo "  WAN iface: $WAN_IFACE"
-echo "  awg bin:   $AWG_BIN"
 
 # =============================================================================
-echo "[2/9] Downloading Mihomo if absent..."
+echo "[2/9] Preparing directories & native Mihomo binary..."
 # =============================================================================
-if [ ! -x /usr/bin/mihomo ]; then
-    URL=$(curl -s --max-time 15 https://api.github.com/repos/MetaCubeX/mihomo/releases/latest 2>/dev/null | \
-          grep -o '"browser_download_url": *"[^"]*mihomo-linux-arm64-v1\.[0-9.]*\.gz"' | \
-          head -n 1 | cut -d '"' -f 4)
-    [ -z "$URL" ] && { echo "ERROR: cannot fetch Mihomo URL"; exit 1; }
-    echo "  downloading: $URL"
-    curl -fL --max-time 120 "$URL" -o /tmp/mihomo.gz
+mkdir -p "$MIHOMO_DIR" "$AWG_DIR"
+
+# --- Нативная установка Mihomo ---
+# Скачиваем бинарник с GitHub Releases. Для aarch64 нужен mihomo-linux-arm64.
+# Источник: https://github.com/MetaCubeX/mihomo/releases
+MIHOMO_VER="v1.18.1" # Можно заменить на актуальную версию
+MIHOMO_URL="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/mihomo-linux-arm64-${MIHOMO_VER}.gz"
+echo "  Downloading Mihomo ${MIHOMO_VER}..."
+if curl -fL --max-time 60 "$MIHOMO_URL" -o /tmp/mihomo.gz; then
     gunzip -f /tmp/mihomo.gz
+    chmod +x /tmp/mihomo
     mv /tmp/mihomo /usr/bin/mihomo
-    chmod +x /usr/bin/mihomo
+    echo "  Mihomo binary installed to /usr/bin/mihomo"
+else
+    echo "ERROR: Failed to download Mihomo binary."
+    exit 1
 fi
-echo "  mihomo: $(timeout 5 /usr/bin/mihomo -v 2>&1 | head -1)"
 
 # =============================================================================
-echo "[3/9] Configuring wgserver + peer_router (loopback)…"
+echo "[3/9] Generating AWG server config..."
 # =============================================================================
-touch /etc/config/wireguard_server
+SRV_PRIV=$(timeout 10 $AWG_BIN genkey)
+SRV_PUB=$(echo "$SRV_PRIV" | timeout 10 $AWG_BIN pubkey)
+CLI_PRIV=$(timeout 10 $AWG_BIN genkey)
+CLI_PUB=$(echo "$CLI_PRIV" | timeout 10 $AWG_BIN pubkey)
 
-if ! uci -q get wireguard_server.main_server >/dev/null 2>&1; then
-    echo "  creating main_server…"
-    SRV_PRIV=$(timeout 10 $AWG_BIN genkey)
-    SRV_PUB=$(echo "$SRV_PRIV" | timeout 10 $AWG_BIN pubkey)
-    uci set wireguard_server.main_server='servers'
-    uci set wireguard_server.main_server.address_v4='10.1.0.1/24'
-    uci set wireguard_server.main_server.port='51820'
-    uci set wireguard_server.main_server.client_to_client='0'
-    uci set wireguard_server.main_server.masq='1'
-    uci set wireguard_server.main_server.private_key="$SRV_PRIV"
-    uci set wireguard_server.main_server.public_key="$SRV_PUB"
-    uci set wireguard_server.main_server.obfuscation='1'
-    uci set wireguard_server.main_server.type='1'
-    uci set wireguard_server.main_server.access='ACCEPT'
+cat << EOF > "$AWG_DIR/awg0.conf"
+[Interface]
+PrivateKey = $SRV_PRIV
+Address = 10.1.0.1/24
+ListenPort = $WGS_PORT
+
+# Obfuscation params (AmneziaWG 2.0/3.0+)
+Jc = 3
+Jmin = 50
+Jmax = 1000
+S1 = 75
+S2 = 75
+H1 = 1234567891
+H2 = 1234567892
+H3 = 1234567893
+H4 = 1234567894
+
+[Peer]
+PublicKey = $CLI_PUB
+AllowedIPs = 10.1.1.2/32
+PersistentKeepalive = 25
+EOF
+echo "  AWG config saved to $AWG_DIR/awg0.conf"
+
+# =============================================================================
+echo "[4/9] Creating procd init script for AmneziaWG..."
+# =============================================================================
+# Сервис будет запускать userspace-демон amneziawg-go.
+# Источник: адаптировано из https://github.com/mishamosher/amneziawg-openwrt-edge
+cat << 'INIT' > /etc/init.d/amneziawg-go
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=95
+STOP=10
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /usr/bin/amneziawg-go
+    procd_append_param command -f awg0
+    procd_set_param respawn
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+INIT
+chmod +x /etc/init.d/amneziawg-go
+
+# Запускаем сервис и применяем конфигурацию
+/etc/init.d/amneziawg-go enable
+/etc/init.d/amneziawg-go start
+sleep 3
+
+# Ожидание интерфейса и применение настроек
+i=0
+while [ $i -lt 15 ]; do
+    ip link show "$AWG_IFACE" >/dev/null 2>&1 && break
+    sleep 1; i=$((i+1))
+done
+if ! ip link show "$AWG_IFACE" >/dev/null 2>&1; then
+    echo "ERROR: $AWG_IFACE did not appear. Check 'logread | grep amneziawg'."
+    exit 1
 fi
+$AWG_BIN setconf "$AWG_IFACE" "$AWG_DIR/awg0.conf"
+ip link set up dev "$AWG_IFACE"
+ip -4 addr show "$AWG_IFACE" 2>/dev/null | grep -q "10.1.0.1" || ip addr add 10.1.0.1/24 dev "$AWG_IFACE"
+echo "  $AWG_IFACE: UP"
 
-# peer_router: пересоздать (uninstall мог удалить)
-CLI_PRIV=$(uci -q get wireguard_server.peer_router.private_key)
-CLI_PUB=$(uci -q get wireguard_server.peer_router.public_key)
-if [ -z "$CLI_PRIV" ] || [ -z "$CLI_PUB" ]; then
-    CLI_PRIV=$(timeout 10 $AWG_BIN genkey)
-    CLI_PUB=$(echo "$CLI_PRIV" | timeout 10 $AWG_BIN pubkey)
-fi
-uci set wireguard_server.peer_router='peers'
-uci set wireguard_server.peer_router.name='router-local'
-uci set wireguard_server.peer_router.peer_id='router'
-uci set wireguard_server.peer_router.presharedkey_enable='0'
-uci set wireguard_server.peer_router.dns='1.1.1.1'
-uci set wireguard_server.peer_router.allowed_ips='0.0.0.0/0'
-uci set wireguard_server.peer_router.mtu='1340'
-uci set wireguard_server.peer_router.persistent_keepalive='25'
-uci set wireguard_server.peer_router.public_key="$CLI_PUB"
-uci set wireguard_server.peer_router.private_key="$CLI_PRIV"
-uci set wireguard_server.peer_router.client_ip='10.1.1.2/32'
-uci set wireguard_server.peer_router.deprecated='0'
-uci commit wireguard_server
+# =============================================================================
+echo "[5/9] Integrating profile into GL.iNet native Web UI..."
+# =============================================================================
+uci -q delete wireguard.group_9901
+uci -q delete wireguard.peer_9901
 
-if ! uci -q get network.wgserver >/dev/null 2>&1; then
-    uci set network.wgserver='interface'
-    uci set network.wgserver.proto='wgserver'
-    uci set network.wgserver.config='main_server'
-    uci set network.wgserver.gl_vpn_server='1'
-fi
-uci set network.wgserver.disabled='0'
-uci commit network
-
-WGS_PORT=$(uci -q get wireguard_server.main_server.port || echo 51820)
-SRV_PUB=$(uci -q get wireguard_server.main_server.public_key)
-
-# peer_9901 (loopback-клиент для mihomo)
-touch /etc/config/wireguard
 uci set wireguard.group_9901='groups'
 uci set wireguard.group_9901.group_type='2'
 uci set wireguard.group_9901.auth_type='0'
-uci set wireguard.group_9901.group_name='Mihomo-Sub'
+uci set wireguard.group_9901.group_name='Native AWG (Mihomo-Sub)'
+
 uci set wireguard.peer_9901='peers'
 uci set wireguard.peer_9901.group_id='9901'
-uci set wireguard.peer_9901.name='router-local'
+uci set wireguard.peer_9901.name='router-local-mihomo'
 uci set wireguard.peer_9901.address_v4='10.1.1.2/32'
 uci set wireguard.peer_9901.private_key="$CLI_PRIV"
 uci set wireguard.peer_9901.public_key="$SRV_PUB"
@@ -143,101 +181,23 @@ uci set wireguard.peer_9901.presharedkey_enable='0'
 uci set wireguard.peer_9901.local_access='0'
 uci set wireguard.peer_9901.masq='1'
 uci set wireguard.peer_9901.type='1'
-uci commit wireguard
 
-# firewall зона wgserver + порт
-if ! uci -q get firewall.wgserver >/dev/null 2>&1; then
-    uci set firewall.wgserver='zone'
-    uci set firewall.wgserver.name='wgserver'
-    uci set firewall.wgserver.input='ACCEPT'
-    uci set firewall.wgserver.output='ACCEPT'
-    uci set firewall.wgserver.network='wgserver'
-    uci set firewall.wgserver.masq='1'
-    uci set firewall.wgserver.mtu_fix='1'
-    uci set firewall.wgserver.enabled='1'
-fi
-uci -q delete firewall.wgserver_allow
-uci set firewall.wgserver_allow='rule'
-uci set firewall.wgserver_allow.name='wgserver_allow'
-uci set firewall.wgserver_allow.src='wan'
-uci set firewall.wgserver_allow.proto='udp'
-uci set firewall.wgserver_allow.dest_port="$WGS_PORT"
-uci set firewall.wgserver_allow.target='ACCEPT'
-uci set firewall.wgserver_allow.enabled='1'
-uci -q delete firewall.wgserver2lan
-uci set firewall.wgserver2lan='rule'
-uci set firewall.wgserver2lan.name='wgserver2lan'
-uci set firewall.wgserver2lan.src='wgserver'
-uci set firewall.wgserver2lan.dest='lan'
-uci set firewall.wgserver2lan.proto='all'
-uci set firewall.wgserver2lan.target='ACCEPT'
-uci set firewall.wgserver2lan.enabled='1'
-uci commit firewall
-
-# === КРИТИЧНО: bring-up wgserver с таймаутом ===
-if ip link show wgserver >/dev/null 2>&1; then
-    echo "  wgserver:   already UP"
-else
-    echo "  wgserver:   starting (timeout 20s)…"
-    if [ -x /etc/init.d/wireguard_server ]; then
-        timeout 20 /etc/init.d/wireguard_server start 2>/dev/null || true
-    fi
-    if ! ip link show wgserver >/dev/null 2>&1; then
-        timeout 20 ifup wgserver 2>/dev/null || true
-    fi
-    # Ждём до 15 сек
-    i=0; while [ $i -lt 15 ]; do
-        ip link show wgserver >/dev/null 2>&1 && break
-        sleep 1; i=$((i+1))
-    done
-    if ! ip link show wgserver >/dev/null 2>&1; then
-        echo "  WARN: wgserver not UP after 15s. Continuing anyway."
-        echo "        (peer_router will be added when wgserver comes up)"
-    fi
-fi
-
-# IP на wgserver
-SRV_CIDR=$(uci -q get wireguard_server.main_server.address_v4)
-if [ -n "$SRV_CIDR" ] && ip link show wgserver >/dev/null 2>&1; then
-    SRV_IP=$(echo "$SRV_CIDR" | cut -d/ -f1)
-    ip -4 addr show wgserver 2>/dev/null | grep -q "$SRV_IP" || \
-        ip addr add "$SRV_CIDR" dev wgserver 2>/dev/null || true
-fi
-
-# Obfuscation params — только если wgserver UP, с таймаутом
-if ip link show wgserver >/dev/null 2>&1; then
-    SHOWCONF=$(timeout 10 $AWG_BIN showconf wgserver 2>/dev/null || echo "")
-    if [ -n "$SHOWCONF" ]; then
-        for p in jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5; do
-            v=$(echo "$SHOWCONF" | grep -i "^${p}[[:space:]]*=" | head -1 | cut -d= -f2 | tr -d ' ')
-            [ -n "$v" ] && uci set "wireguard.peer_9901.${p}=$v" || uci -q delete "wireguard.peer_9901.${p}"
-        done
-        uci commit wireguard
-        echo "  obfuscation params: copied from wgserver"
+# Копируем параметры обфускации из живого интерфейса
+for param in jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5; do
+    val=$($AWG_BIN showconf "$AWG_IFACE" 2>/dev/null | grep -i "^${param}[[:space:]]*=" | head -n 1 | cut -d '=' -f 2 | tr -d ' ')
+    if [ -n "$val" ]; then
+        uci set "wireguard.peer_9901.${param}=$val"
     else
-        echo "  obfuscation params: SKIPPED (awg showconf failed/timed out)"
+        uci -q delete "wireguard.peer_9901.${param}"
     fi
-fi
-
-# Hot-add peer_router
-if ip link show wgserver >/dev/null 2>&1; then
-    timeout 10 $AWG_BIN set wgserver peer "$CLI_PUB" allowed-ips 10.1.1.2/32 2>/dev/null || true
-fi
-
-echo "  wgserver: $(ip -4 addr show wgserver 2>/dev/null | awk '/inet / {print $2}' | head -1)"
-echo "  peer_9901 endpoint: 127.0.0.1:${WGS_PORT}"
-
-pause_step "wgserver configured"
+done
+uci commit wireguard
+echo "  GL.iNet UI profile: Injected"
 
 # =============================================================================
-echo "[4/9] Writing config.yaml (no .dat, 2 rules with IP-CIDR)..."
+echo "[6/9] Writing Mihomo config.yaml..."
 # =============================================================================
-mkdir -p "$MIHOMO_DIR"
-
-# Удаляем все geo-базы — с IP-CIDR они не нужны
-rm -f "$MIHOMO_DIR/GeoIP.dat" "$MIHOMO_DIR/GeoSite.dat" \
-      "$MIHOMO_DIR/geoip.dat" "$MIHOMO_DIR/geosite.dat" \
-      "$MIHOMO_DIR/country.mmdb" 2>/dev/null || true
+rm -f "$MIHOMO_DIR"/*.dat "$MIHOMO_DIR"/country.mmdb 2>/dev/null || true
 
 cat << YAML > "$MIHOMO_DIR/config.yaml"
 mixed-port: 7890
@@ -301,156 +261,143 @@ rules:
   - IP-CIDR6,::1/128,DIRECT,no-resolve
   - MATCH,PROXY
 YAML
-
-echo "  config.yaml: 9x IP-CIDR + MATCH,PROXY"
-echo "  dns: DoH 1.1.1.1#PROXY + 8.8.8.8#PROXY"
-echo "  group: url-test lazy:false interval:60"
-echo "  NOTE: no GeoIP.dat/GeoSite.dat used"
-
-pause_step "Config written"
+echo "  config.yaml: written"
 
 # =============================================================================
-echo "[5/9] Installing init.d/mihomo..."
+echo "[7/9] Creating procd init script for Mihomo..."
 # =============================================================================
-cat << 'INIT_MIHOMO' > /etc/init.d/mihomo
+# Источник: адаптировано из https://2clash.com.cn/clash-openwrt-mihomo-native/
+cat << 'INIT' > /etc/init.d/mihomo
 #!/bin/sh /etc/rc.common
-START=95
-STOP=10
 USE_PROCD=1
+START=99
+STOP=01
+CONF=/etc/mihomo/config.yaml
+WORK_DIR=/etc/mihomo
 
 start_service() {
+    # Создаём TUN-устройство, если его нет
+    [ ! -c /dev/net/tun ] && {
+        mkdir -p /dev/net
+        mknod /dev/net/tun c 10 200
+        chmod 600 /dev/net/tun
+    }
     procd_open_instance
-    procd_set_param command /usr/bin/mihomo -d /etc/mihomo
-    procd_set_param respawn
+    procd_set_param command /usr/bin/mihomo
+    procd_append_param command -d "$WORK_DIR"
+    procd_append_param command -f "$CONF"
+    procd_set_param pidfile /var/run/mihomo.pid
     procd_set_param stdout 1
     procd_set_param stderr 1
+    procd_set_param respawn
+    procd_set_param respawn_threshold 3
+    procd_set_param respawn_timeout 10
+    procd_set_param respawn_retry 5
     procd_close_instance
-    (
-        i=0
-        while [ $i -lt 60 ]; do
-            if ip link show utun >/dev/null 2>&1; then
-                ip link set up dev utun 2>/dev/null
-                sysctl -w net.ipv4.conf.utun.accept_local=1 >/dev/null 2>&1
-                sysctl -w net.ipv4.conf.utun.rp_filter=0 >/dev/null 2>&1
-                ifup utun 2>/dev/null
-                sleep 2
-                ip route show table 200 2>/dev/null | grep -q "^default" || \
-                    ip route replace default dev utun table 200 2>/dev/null
-                ip route show table 205 2>/dev/null | grep -q "^default" || \
-                    ip route replace default dev utun table 205 2>/dev/null
-                ip route show table 205 2>/dev/null | grep -q "10.1.1.2" || \
-                    ip route replace 10.1.1.2/32 dev wgserver table 205 2>/dev/null
-                logger -t mihomo-init "utun up, routing configured (${i}s)"
-                break
-            fi
-            sleep 1
-            i=$((i + 1))
-        done
-        [ $i -ge 60 ] && logger -t mihomo-init "ERROR: utun did not come up in 60s"
-    ) &
 }
 
 stop_service() {
-    ifdown utun 2>/dev/null
+    rm -f /var/run/mihomo.pid
 }
-INIT_MIHOMO
+
+reload_service() {
+    stop
+    sleep 1
+    start
+}
+INIT
 chmod +x /etc/init.d/mihomo
+
 /etc/init.d/mihomo enable
+/etc/init.d/mihomo start
+sleep 5
+
+# Ожидание появления utun
+i=0
+while [ $i -lt 30 ]; do
+    ip link show utun >/dev/null 2>&1 && break
+    sleep 1; i=$((i+1))
+done
+if ip link show utun >/dev/null 2>&1; then
+    ip link set up dev utun 2>/dev/null
+    sysctl -w net.ipv4.conf.utun.accept_local=1 >/dev/null 2>&1
+    sysctl -w net.ipv4.conf.utun.rp_filter=0 >/dev/null 2>&1
+    echo "  utun: UP"
+else
+    echo "  WARN: utun did not appear. Check 'logread | grep mihomo'."
+fi
 
 # =============================================================================
-echo "[6/9] UCI network…"
+echo "[8/9] Configuring UCI network & firewall (Routing)..."
 # =============================================================================
-
-# Чистим legacy от v3.1 и старых версий
-for s in awg_sub_rt_peer awg_sub_rt_peer_9910 awg_sub_rt_peer_200 awg_sub_rt_peer_205 \
-         awg_sub_rt_utun awg_sub_rule_iif awg_sub_rule_mark \
-         mihomo_rt_peer_main mihomo_rt_peer_9910 mihomo_rt_peer_200 mihomo_rt_peer_205 \
-         mihomo_rt_utun mihomo_rule_iif utun; do
+# Чистка старых правил
+for s in mihomo_rt_peer_main mihomo_rt_peer_200 mihomo_rt_peer_205 mihomo_rt_utun mihomo_rule_iif utun; do
     uci -q delete "network.$s"
 done
 
-# utun
 uci set network.utun='interface'
 uci set network.utun.proto='none'
 uci set network.utun.device='utun'
 uci set network.utun.auto='0'
 
-# 10.1.1.2/32 в 3 таблицах + main
 uci set network.mihomo_rt_peer_main='route'
-uci set network.mihomo_rt_peer_main.interface='wgserver'
+uci set network.mihomo_rt_peer_main.interface="$AWG_IFACE"
 uci set network.mihomo_rt_peer_main.target='10.1.1.2/32'
 
-uci set network.mihomo_rt_peer_9910='route'
-uci set network.mihomo_rt_peer_9910.interface='wgserver'
-uci set network.mihomo_rt_peer_9910.target='10.1.1.2/32'
-uci set network.mihomo_rt_peer_9910.table='9910'
-
 uci set network.mihomo_rt_peer_200='route'
-uci set network.mihomo_rt_peer_200.interface='wgserver'
+uci set network.mihomo_rt_peer_200.interface="$AWG_IFACE"
 uci set network.mihomo_rt_peer_200.target='10.1.1.2/32'
 uci set network.mihomo_rt_peer_200.table='200'
 
 uci set network.mihomo_rt_peer_205='route'
-uci set network.mihomo_rt_peer_205.interface='wgserver'
+uci set network.mihomo_rt_peer_205.interface="$AWG_IFACE"
 uci set network.mihomo_rt_peer_205.target='10.1.1.2/32'
 uci set network.mihomo_rt_peer_205.table='205'
 
-# default via utun в 200
 uci set network.mihomo_rt_utun='route'
 uci set network.mihomo_rt_utun.interface='utun'
 uci set network.mihomo_rt_utun.target='0.0.0.0/0'
 uci set network.mihomo_rt_utun.table='200'
 
-# rule 50
 uci set network.mihomo_rule_iif='rule'
-uci set network.mihomo_rule_iif.in='wgserver'
+uci set network.mihomo_rule_iif.in="$AWG_IFACE"
 uci set network.mihomo_rule_iif.lookup='200'
 uci set network.mihomo_rule_iif.priority='50'
-
 uci commit network
 
-# =============================================================================
-echo "[7/9] UCI firewall…"
-# =============================================================================
-
-for s in awg_sub_fwd_wan awg_sub_fwd_utun awg_sub_fwd_ret \
-         awg_sub_mangle_pre awg_sub_mangle_out awg_sub_mss \
-         awg_sub_dns_udp awg_sub_dns_tcp \
-         mihomo_fwd_wan mihomo_fwd_utun mihomo_fwd_ret \
-         mihomo_dns_udp mihomo_dns_tcp mihomo_lan_access; do
+# Firewall
+for s in mihomo_fwd_wan mihomo_fwd_utun mihomo_fwd_ret mihomo_dns_udp mihomo_dns_tcp mihomo_lan_access utun; do
     uci -q delete "firewall.$s"
 done
 
-if ! uci -q get firewall.utun >/dev/null 2>&1; then
-    uci set firewall.utun='zone'
-    uci set firewall.utun.name='utun'
-    uci set firewall.utun.network='utun'
-    uci set firewall.utun.input='ACCEPT'
-    uci set firewall.utun.output='ACCEPT'
-    uci set firewall.utun.forward='ACCEPT'
-    uci set firewall.utun.masq='1'
-    uci set firewall.utun.mtu_fix='1'
-    uci set firewall.utun.enabled='1'
-fi
+uci set firewall.utun='zone'
+uci set firewall.utun.name='utun'
+uci set firewall.utun.network='utun'
+uci set firewall.utun.input='ACCEPT'
+uci set firewall.utun.output='ACCEPT'
+uci set firewall.utun.forward='ACCEPT'
+uci set firewall.utun.masq='1'
+uci set firewall.utun.mtu_fix='1'
+uci set firewall.utun.enabled='1'
 
 uci set firewall.mihomo_fwd_wan='forwarding'
-uci set firewall.mihomo_fwd_wan.src='wgserver'
+uci set firewall.mihomo_fwd_wan.src="$AWG_IFACE"
 uci set firewall.mihomo_fwd_wan.dest='wan'
 uci set firewall.mihomo_fwd_wan.enabled='1'
 
 uci set firewall.mihomo_fwd_utun='forwarding'
-uci set firewall.mihomo_fwd_utun.src='wgserver'
+uci set firewall.mihomo_fwd_utun.src="$AWG_IFACE"
 uci set firewall.mihomo_fwd_utun.dest='utun'
 uci set firewall.mihomo_fwd_utun.enabled='1'
 
 uci set firewall.mihomo_fwd_ret='forwarding'
 uci set firewall.mihomo_fwd_ret.src='utun'
-uci set firewall.mihomo_fwd_ret.dest='wgserver'
+uci set firewall.mihomo_fwd_ret.dest="$AWG_IFACE"
 uci set firewall.mihomo_fwd_ret.enabled='1'
 
 uci set firewall.mihomo_dns_udp='redirect'
 uci set firewall.mihomo_dns_udp.name='mihomo_dns_udp'
-uci set firewall.mihomo_dns_udp.src='wgserver'
+uci set firewall.mihomo_dns_udp.src="$AWG_IFACE"
 uci set firewall.mihomo_dns_udp.proto='udp'
 uci set firewall.mihomo_dns_udp.src_dport='53'
 uci set firewall.mihomo_dns_udp.dest_ip='127.0.0.1'
@@ -461,7 +408,7 @@ uci set firewall.mihomo_dns_udp.enabled='1'
 
 uci set firewall.mihomo_dns_tcp='redirect'
 uci set firewall.mihomo_dns_tcp.name='mihomo_dns_tcp'
-uci set firewall.mihomo_dns_tcp.src='wgserver'
+uci set firewall.mihomo_dns_tcp.src="$AWG_IFACE"
 uci set firewall.mihomo_dns_tcp.proto='tcp'
 uci set firewall.mihomo_dns_tcp.src_dport='53'
 uci set firewall.mihomo_dns_tcp.dest_ip='127.0.0.1'
@@ -477,74 +424,57 @@ uci set firewall.mihomo_lan_access.proto='tcp udp'
 uci set firewall.mihomo_lan_access.dest_port='7890 9090 1053'
 uci set firewall.mihomo_lan_access.target='ACCEPT'
 uci set firewall.mihomo_lan_access.enabled='1'
-
 uci commit firewall
 
 # =============================================================================
-echo "[8/9] sysctl + cleanup + apply…"
+echo "[9/9] Applying network changes & final checks..."
 # =============================================================================
-
-for iface in all default lo wgserver utun; do
+for iface in all default lo "$AWG_IFACE" utun; do
     sysctl -w net.ipv4.conf.$iface.accept_local=1 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.conf.$iface.rp_filter=0 >/dev/null 2>&1 || true
 done
 
 touch /etc/sysctl.conf
 sed -i '/# BEGIN MIHOMO_SYSCTL/,/# END MIHOMO_SYSCTL/d' /etc/sysctl.conf
-cat << 'SYSCTL' >> /etc/sysctl.conf
+cat << SYSCTL >> /etc/sysctl.conf
 # BEGIN MIHOMO_SYSCTL
 net.ipv4.conf.all.accept_local=1
 net.ipv4.conf.default.accept_local=1
 net.ipv4.conf.lo.accept_local=1
-net.ipv4.conf.wgserver.accept_local=1
+net.ipv4.conf.$AWG_IFACE.accept_local=1
 net.ipv4.conf.utun.accept_local=1
 net.ipv4.conf.all.rp_filter=0
 net.ipv4.conf.default.rp_filter=0
 net.ipv4.conf.lo.rp_filter=0
-net.ipv4.conf.wgserver.rp_filter=0
+net.ipv4.conf.$AWG_IFACE.rp_filter=0
 net.ipv4.conf.utun.rp_filter=0
 # END MIHOMO_SYSCTL
 SYSCTL
 
-sed -i '/# BEGIN AWG_SUB_RULES/,/# END AWG_SUB_RULES/d' /etc/firewall.user 2>/dev/null || true
-rm -f /etc/hotplug.d/iface/99-awg-sub-restore 2>/dev/null || true
-
-echo "  network reload..."
+echo "  Reloading network & firewall..."
 timeout 30 /etc/init.d/network reload || true
-sleep 3
-
-echo "  firewall reload..."
+sleep 4
 timeout 40 /etc/init.d/firewall reload || true
-sleep 2
-
-echo "  mihomo start..."
-rm -f "$MIHOMO_DIR/sub.yaml" "$MIHOMO_DIR/happ_sub.yaml" 2>/dev/null || true
-timeout 20 /etc/init.d/mihomo restart || true
-
-echo "  waiting for utun (60s max — no geo download)…"
-i=0
-while [ $i -lt 60 ]; do
-    ip link show utun >/dev/null 2>&1 && break
-    sleep 1; i=$((i + 1))
-    [ $((i % 10)) -eq 0 ] && echo "    ...${i}s"
-done
-[ -d /sys/class/net/utun ] && timeout 10 ifup utun 2>/dev/null || true
 sleep 3
+
+# Принудительный подъём utun и маршрутов
+ip link set up dev utun 2>/dev/null || true
+ifup utun 2>/dev/null || true
+sleep 2
 
 echo ""
 echo "=== Self-check ==="
-echo "  utun:       $(ip link show utun 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
-echo "  table 200:  $(ip route show table 200 | head -2 | tr '\n' ' ')"
-echo "  table 205:  $(ip route show table 205 | head -2 | tr '\n' ' ')"
-echo "  rule 50:    $(ip rule show | grep '50:' | head -1)"
-echo "  .dat files: $(ls /etc/mihomo/*.dat 2>/dev/null | wc -l) (должно быть 0)"
+echo "  amneziawg-go: $(pgrep -f amneziawg-go >/dev/null && echo 'RUNNING' || echo 'DOWN')"
+echo "  mihomo:       $(pgrep -f '/usr/bin/mihomo' >/dev/null && echo 'RUNNING' || echo 'DOWN')"
+echo "  $AWG_IFACE:   $(ip link show $AWG_IFACE 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
+echo "  utun:         $(ip link show utun 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
+echo "  table 200:    $(ip route show table 200 | head -2 | tr '\n' ' ')"
+echo "  rule 50:      $(ip rule show | grep '50:' | head -1)"
+
 PROXY_IP=$(timeout 15 curl -x http://127.0.0.1:7890 -4 -s https://api.ipify.org 2>/dev/null || echo "TIMEOUT")
-echo "  proxy IP:   $PROXY_IP"
+echo "  proxy IP:     $PROXY_IP"
 
-# =============================================================================
-echo "[9/9] WebUI + persistence…"
-# =============================================================================
-
+# WebUI
 if [ "$AUTO_MODE" = "--auto" ]; then UI_ANS="y"
 else printf "\n>>> Download Metacubexd Web UI? (y/n): "; read -r UI_ANS; fi
 
@@ -556,42 +486,30 @@ case "$UI_ANS" in
            curl -fL -x http://127.0.0.1:7890 --max-time 40 "$UI_URL" -o /tmp/ui.tgz 2>/dev/null; then
             tar -xzf /tmp/ui.tgz -C "$MIHOMO_DIR/ui" && rm -f /tmp/ui.tgz
             find "$MIHOMO_DIR/ui" -type f -name "*.js" -exec sed -i "s|127\.0\.0\.1|${LAN_IP}|g" {} + 2>/dev/null
-            timeout 15 /etc/init.d/mihomo restart || true
-            sleep 4
+            /etc/init.d/mihomo restart 2>/dev/null
+            sleep 3
             echo "  WebUI: http://${LAN_IP}:9090/ui/"
         else
-            rm -f /tmp/ui.tgz; echo "  WebUI: FAILED"
+            rm -f /tmp/ui.tgz; echo "  WebUI: FAILED to download"
         fi ;;
     *) echo "  WebUI skipped" ;;
 esac
 
-if [ "$AUTO_MODE" = "--auto" ]; then KEEP_ANS="y"
-else printf "\n>>> Preserve configs across upgrades? (y/n): "; read -r KEEP_ANS; fi
-
-case "$KEEP_ANS" in
-    y|Y|yes|YES|д|Д)
-        touch /etc/sysupgrade.conf
-        for item in /etc/mihomo /etc/init.d/mihomo /etc/sysctl.conf /usr/bin/mihomo /root/router-local.conf; do
-            grep -qxF "$item" /etc/sysupgrade.conf 2>/dev/null || echo "$item" >> /etc/sysupgrade.conf
-        done
-        echo "  added to /etc/sysupgrade.conf" ;;
-    *) echo "  skipped" ;;
-esac
-
-
+# Persistence
+touch /etc/sysupgrade.conf
+for item in /etc/mihomo /etc/amnezia /etc/sysctl.conf /etc/init.d/amneziawg-go /etc/init.d/mihomo; do
+    grep -qxF "$item" /etc/sysupgrade.conf 2>/dev/null || echo "$item" >> /etc/sysupgrade.conf
+done
+echo "  Paths added to /etc/sysupgrade.conf"
 
 echo ""
 echo "============================================================"
-echo "  DONE"
+echo "  NATIVE SETUP COMPLETE (v6.0)"
 echo "============================================================"
-echo "  rules:  9x IP-CIDR DIRECT + MATCH,PROXY"
-echo "  dns:    DoH 1.1.1.1#PROXY"
-echo "  group:  url-test lazy:false interval:60"
-echo "  no GeoIP.dat/GeoSite.dat"
-echo ""
-echo "  LAN-PC test (PowerShell):"
-echo "    curl.exe --ssl-no-revoke -4 -s -x http://${LAN_IP}:7890 https://api.ipify.org"
-echo "  WG-client test (phone):"
-echo "    https://api.ipify.org"
-echo "  WebUI:"
-echo "    http://${LAN_IP}:9090/ui/"
+echo "  WebUI: http://${LAN_IP}:9090/ui/"
+echo "  Proxy Test: curl -x http://${LAN_IP}:7890 https://api.ipify.org"
+echo "  Logs (AWG):  logread | grep amneziawg"
+echo "  Logs (Mihomo): logread | grep mihomo"
+echo "  Service control: /etc/init.d/amneziawg-go {start|stop|restart}"
+echo "                   /etc/init.d/mihomo {start|stop|restart}"
+echo "============================================================"
