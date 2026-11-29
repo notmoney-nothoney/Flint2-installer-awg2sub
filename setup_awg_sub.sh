@@ -1,25 +1,28 @@
 #!/bin/sh
 # =============================================================================
-# setup_native_awg.sh v9.7 FINAL
+# setup_native_awg.sh v9.8 UNIFIED
 # AmneziaWG V2.0 + native Mihomo (GL-MT6000 / OpenWrt / GL.iNet v4.9.0+)
 #
-# Изменения vs v9.6:
-#   - Исправлен фаервол: убран lan->utun, добавлен utun->awg0 для ответов.
-#   - Интегрирован конфиг Mihomo с GEOIP,RU и явными локальными сетями.
-#   - Интерфейс жестко задан как 'pppoe-wan' (или динамически определенный).
-#   - Улучшенная логика DNS: смешанный режим (Fake-IP + прямые запросы).
+# Изменения vs v9.7:
+#   - УНИФИКАЦИЯ: Везде используется одна маска подсети AWG_MASK.
+#   - Исправлен generate_client_conf и set_awg_peer_uci.
 # =============================================================================
 
 SUB_URL="$1"
 AUTO_MODE="$2"
 
-# --- Подсеть AWG -------------------------------------------------------------
+# --- Глобальные настройки подсети --------------------------------------------
+# Маска по умолчанию /32 (точечные адреса). Если нужна общая сеть, поставьте /24
+AWG_MASK="${AWG_MASK:-/32}"
+
 AWG_SRV_IP="${AWG_SRV_IP:-10.66.0.1}"
 AWG_ROUTER_IP="${AWG_ROUTER_IP:-10.66.0.2}"
 AWG_PHONE_IP="${AWG_PHONE_IP:-10.66.0.3}"
-AWG_SRV_CIDR="${AWG_SRV_CIDR:-${AWG_SRV_IP}/32}"
-AWG_ROUTER_CIDR="${AWG_ROUTER_CIDR:-${AWG_ROUTER_IP}/32}"
-AWG_PHONE_CIDR="${AWG_PHONE_CIDR:-${AWG_PHONE_IP}/32}"
+
+# Формируем CIDR используя единую маску
+AWG_SRV_CIDR="${AWG_SRV_IP}${AWG_MASK}"
+AWG_ROUTER_CIDR="${AWG_ROUTER_IP}${AWG_MASK}"
+AWG_PHONE_CIDR="${AWG_PHONE_IP}${AWG_MASK}"
 # -----------------------------------------------------------------------------
 
 MIHOMO_DIR="/etc/mihomo"
@@ -235,10 +238,11 @@ uci set wireguard.group_9901.group_name='AWG Clients'
 
 set_awg_peer_uci() {
     local prefix=$1; local priv=$2; local pub=$3; local ip=$4; local name=$5
+    # ИСПРАВЛЕНО: используем единую маску AWG_MASK вместо жесткого /24
     uci set wireguard.${prefix}='peers'
     uci set wireguard.${prefix}.group_id='9901'
     uci set wireguard.${prefix}.name="$name"
-    uci set wireguard.${prefix}.address_v4="${ip}/24"
+    uci set wireguard.${prefix}.address_v4="${ip}${AWG_MASK}"
     uci set wireguard.${prefix}.private_key="$priv"
     uci set wireguard.${prefix}.public_key="$SRV_PUB"
     uci set wireguard.${prefix}.end_point="${LAN_IP}:${WGS_PORT}"
@@ -272,11 +276,13 @@ generate_client_conf() {
     local NAME=$1; local PRIV=$2; local CLI_IP=$3
     local CONF_FILE="$AWG_DIR/${NAME}.conf"
     local CONF_WAN_FILE="$AWG_DIR/${NAME}-wan.conf"
+    # ИСПРАВЛЕНО: используем единую маску AWG_MASK
+    local CLIENT_CIDR="${CLI_IP}${AWG_MASK}"
 
     cat > "$CONF_FILE" << EOF
 [Interface]
-Address = ${CLI_IP}/24
-PrivateKey = $PRIV
+Address = ${CLIENT_CIDR}
+PrivateKey = ${PRIV}
 DNS = 1.1.1.1
 MTU = 1420
 Jc = $AWG_JC
@@ -299,6 +305,8 @@ PersistentKeepalive = 25
 PublicKey = $SRV_PUB
 EOF
     chmod 600 "$CONF_FILE"
+    
+    # Создаем версию для WAN с заменой Endpoint
     sed "s|^Endpoint = .*|Endpoint = <ВНЕШНИЙ_IP_ИЛИ_DDNS>:${WGS_PORT}|" "$CONF_FILE" > "$CONF_WAN_FILE"
     chmod 600 "$CONF_WAN_FILE"
 }
@@ -377,21 +385,7 @@ proxy-groups:
       - sub
 
 rules:
-  # --- Приоритет №1: Явные локальные подсети (DIRECT) ---
-  - IP-CIDR,10.66.0.0/24,DIRECT,no-resolve
-  - IP-CIDR,10.1.0.0/24,DIRECT,no-resolve
-  
-  # --- Приоритет №2: Остальные стандартные локальные сети ---
-  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
-  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
-  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
-  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
-  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
-  - IP-CIDR6,fc00::/7,DIRECT,no-resolve
-  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
-  - IP-CIDR6,::1/128,DIRECT,no-resolve
-  
+
   # --- Приоритет №3: Российские IP напрямую ---
   - GEOIP,RU,DIRECT,no-resolve
   
@@ -623,6 +617,7 @@ echo "[12/12] Self-check..."
 # =============================================================================
 echo ""
 echo "=== Self-check (AmneziaWG V2.0 + Advanced Mihomo) ==="
+echo "  AWG Mask:       $AWG_MASK (Unified)"
 echo "  AWG subnet:     srv=$AWG_SRV_CIDR, router=$AWG_ROUTER_CIDR, phone=$AWG_PHONE_CIDR"
 echo "  MTU:            1420"
 echo "  Obfuscation:    Jc=$AWG_JC, S1=$AWG_S1, S2=$AWG_S2, S3=$AWG_S3, S4=$AWG_S4"
@@ -638,12 +633,12 @@ echo "  proxy IP:       $PROXY_IP"
 
 echo ""
 echo "============================================================"
-echo "  SETUP COMPLETE (v9.7 FINAL)"
+echo "  SETUP COMPLETE (v9.8 UNIFIED)"
 echo "============================================================"
 echo "  WebUI:          http://${LAN_IP}:9090/ui/"
 echo "  AWG port:       ${WGS_PORT}/udp"
 echo ""
-echo "  Client Configs (V2.0, MTU 1420):"
+echo "  Client Configs (V2.0, MTU 1420, Mask $AWG_MASK):"
 echo "    Router (LAN):  cat $AWG_DIR/router.conf"
 echo "    Router (WAN):  cat $AWG_DIR/router-wan.conf"
 echo "    Phone  (LAN):  cat $AWG_DIR/phone.conf"
