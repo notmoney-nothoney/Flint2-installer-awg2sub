@@ -1,8 +1,9 @@
 #!/bin/sh
 # =============================================================================
-# setup_native.sh v6.0 (Native Edition, no Docker)
-# Нативная установка amneziawg-go и mihomo для GL.iNet GL-MT6000 (OpenWrt 21.02)
-# Управление сервисами через procd. Без Docker.
+# setup_native_awg.sh v7.0
+# Kernel AmneziaWG (kmod-amneziawg) + native Mihomo (без Docker)
+# Для GL.iNet GL-MT6000 (OpenWrt 21.02-SNAPSHOT)
+# Проверка luci-app-amneziawg ОТКЛЮЧЕНА — скрипт не зависит от неё.
 # =============================================================================
 
 SUB_URL="$1"
@@ -11,7 +12,6 @@ MIHOMO_DIR="/etc/mihomo"
 AWG_DIR="/etc/amnezia"
 AWG_IFACE="awg0"
 WGS_PORT="51820"
-ARCH=$(uname -m) # Ожидается aarch64
 
 [ -z "$SUB_URL" ] && { echo "Usage: sh $0 \"<SUB_URL>\" [--auto]"; exit 1; }
 
@@ -22,79 +22,45 @@ pause_step() {
 }
 
 # =============================================================================
-echo "[1/9] Installing dependencies & AmneziaWG packages..."
+echo "[1/10] Dependencies (без проверки luci-app-amneziawg)..."
 # =============================================================================
-opkg update
-# Базовые утилиты. kmod-tun нужен для TUN-интерфейса Mihomo.
-opkg install curl ca-bundle coreutils-nohup kmod-tun jq
+opkg update >/dev/null 2>&1
+opkg install curl ca-bundle coreutils-nohup kmod-tun jq >/dev/null 2>&1
 
-# --- Установка AmneziaWG ---
-# В стандартном репозитории пакетов нет. Используем скрипт от сообщества,
-# который сам подбирает пакеты под архитектуру и версию OpenWrt.
-# Источник: https://github.com/Slava-Shchipunov/awg-openwrt
-echo "  Installing AmneziaWG packages via community script..."
-if ! wget -qO- https://raw.githubusercontent.com/Slava-Shchipunov/awg-openwrt/refs/heads/master/amneziawg-install.sh | sh; then
-    echo "ERROR: AmneziaWG installation script failed. Check internet connection."
-    exit 1
-fi
-echo "  AmneziaWG packages installed."
-
-# Проверяем наличие бинарников
+opkg list-installed | grep -q kmod-amneziawg || { echo "ERROR: kmod-amneziawg not installed"; exit 1; }
 AWG_BIN=$(command -v awg || command -v wg)
-[ -z "$AWG_BIN" ] && { echo "ERROR: awg/wg binary not found after installation."; exit 1; }
-echo "  awg tools: OK ($AWG_BIN)"
+[ -z "$AWG_BIN" ] && { echo "ERROR: awg binary not found"; exit 1; }
+echo "  awg:        $AWG_BIN"
+echo "  kmod:       present"
 
-# --- Проверка окружения ---
-UBUS_OK=0
-i=0
-while [ $i -lt 20 ]; do
-    ubus list >/dev/null 2>&1 && { UBUS_OK=1; break; }
-    sleep 1; i=$((i+1))
-done
-[ "$UBUS_OK" != "1" ] && { echo "ERROR: ubus not responding. Reboot required."; exit 1; }
+modprobe amneziawg 2>/dev/null || true
+sleep 1
+lsmod | grep -q amneziawg && echo "  module:     loaded" || echo "  module:     WARN not loaded"
 
 LAN_IP=$(uci -q get network.lan.ipaddr || echo "192.168.8.1")
 WAN_IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
 [ -z "$WAN_IFACE" ] && WAN_IFACE=$(uci -q get network.wan.device || echo "pppoe-wan")
-echo "  LAN IP:    $LAN_IP"
-echo "  WAN iface: $WAN_IFACE"
+echo "  LAN IP:     $LAN_IP"
+echo "  WAN iface:  $WAN_IFACE"
 
 # =============================================================================
-echo "[2/9] Preparing directories & native Mihomo binary..."
+echo "[2/10] Preparing directories..."
 # =============================================================================
 mkdir -p "$MIHOMO_DIR" "$AWG_DIR"
 
-# --- Нативная установка Mihomo ---
-# Скачиваем бинарник с GitHub Releases. Для aarch64 нужен mihomo-linux-arm64.
-# Источник: https://github.com/MetaCubeX/mihomo/releases
-MIHOMO_VER="v1.18.1" # Можно заменить на актуальную версию
-MIHOMO_URL="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/mihomo-linux-arm64-${MIHOMO_VER}.gz"
-echo "  Downloading Mihomo ${MIHOMO_VER}..."
-if curl -fL --max-time 60 "$MIHOMO_URL" -o /tmp/mihomo.gz; then
-    gunzip -f /tmp/mihomo.gz
-    chmod +x /tmp/mihomo
-    mv /tmp/mihomo /usr/bin/mihomo
-    echo "  Mihomo binary installed to /usr/bin/mihomo"
-else
-    echo "ERROR: Failed to download Mihomo binary."
-    exit 1
-fi
-
 # =============================================================================
-echo "[3/9] Generating AWG server config..."
+echo "[3/10] Generating AWG keys & config..."
 # =============================================================================
 SRV_PRIV=$(timeout 10 $AWG_BIN genkey)
 SRV_PUB=$(echo "$SRV_PRIV" | timeout 10 $AWG_BIN pubkey)
 CLI_PRIV=$(timeout 10 $AWG_BIN genkey)
 CLI_PUB=$(echo "$CLI_PRIV" | timeout 10 $AWG_BIN pubkey)
 
-cat << EOF > "$AWG_DIR/awg0.conf"
+cat > "$AWG_DIR/awg0.conf" << EOF
 [Interface]
 PrivateKey = $SRV_PRIV
 Address = 10.1.0.1/24
 ListenPort = $WGS_PORT
-
-# Obfuscation params (AmneziaWG 2.0/3.0+)
 Jc = 3
 Jmin = 50
 Jmax = 1000
@@ -110,53 +76,29 @@ PublicKey = $CLI_PUB
 AllowedIPs = 10.1.1.2/32
 PersistentKeepalive = 25
 EOF
-echo "  AWG config saved to $AWG_DIR/awg0.conf"
+echo "  $AWG_DIR/awg0.conf written"
 
 # =============================================================================
-echo "[4/9] Creating procd init script for AmneziaWG..."
+echo "[4/10] Starting AWG (kernel module)..."
 # =============================================================================
-# Сервис будет запускать userspace-демон amneziawg-go.
-# Источник: адаптировано из https://github.com/mishamosher/amneziawg-openwrt-edge
-cat << 'INIT' > /etc/init.d/amneziawg-go
-#!/bin/sh /etc/rc.common
-USE_PROCD=1
-START=95
-STOP=10
-
-start_service() {
-    procd_open_instance
-    procd_set_param command /usr/bin/amneziawg-go
-    procd_append_param command -f awg0
-    procd_set_param respawn
-    procd_set_param stdout 1
-    procd_set_param stderr 1
-    procd_close_instance
-}
-INIT
-chmod +x /etc/init.d/amneziawg-go
-
-# Запускаем сервис и применяем конфигурацию
-/etc/init.d/amneziawg-go enable
-/etc/init.d/amneziawg-go start
-sleep 3
-
-# Ожидание интерфейса и применение настроек
-i=0
-while [ $i -lt 15 ]; do
-    ip link show "$AWG_IFACE" >/dev/null 2>&1 && break
-    sleep 1; i=$((i+1))
-done
-if ! ip link show "$AWG_IFACE" >/dev/null 2>&1; then
-    echo "ERROR: $AWG_IFACE did not appear. Check 'logread | grep amneziawg'."
-    exit 1
+ip link delete "$AWG_IFACE" 2>/dev/null || true
+sleep 1
+if ip link add dev "$AWG_IFACE" type amneziawg 2>/dev/null; then
+    $AWG_BIN setconf "$AWG_IFACE" "$AWG_DIR/awg0.conf"
+    ip addr add 10.1.0.1/24 dev "$AWG_IFACE" 2>/dev/null || true
+    ip link set up dev "$AWG_IFACE"
+else
+    echo "  ip link add failed, trying awg-quick fallback..."
+    AWG_QUICK=$(command -v awg-quick)
+    [ -z "$AWG_QUICK" ] && { echo "ERROR: no amneziawg kernel support"; exit 1; }
+    $AWG_QUICK up "$AWG_DIR/awg0.conf" || { echo "ERROR: awg-quick failed"; exit 1; }
 fi
-$AWG_BIN setconf "$AWG_IFACE" "$AWG_DIR/awg0.conf"
-ip link set up dev "$AWG_IFACE"
-ip -4 addr show "$AWG_IFACE" 2>/dev/null | grep -q "10.1.0.1" || ip addr add 10.1.0.1/24 dev "$AWG_IFACE"
+sleep 1
+ip link show "$AWG_IFACE" >/dev/null 2>&1 || { echo "ERROR: $AWG_IFACE not up"; exit 1; }
 echo "  $AWG_IFACE: UP"
 
 # =============================================================================
-echo "[5/9] Integrating profile into GL.iNet native Web UI..."
+echo "[5/10] Injecting profile into GL.iNet Web UI..."
 # =============================================================================
 uci -q delete wireguard.group_9901
 uci -q delete wireguard.peer_9901
@@ -182,7 +124,6 @@ uci set wireguard.peer_9901.local_access='0'
 uci set wireguard.peer_9901.masq='1'
 uci set wireguard.peer_9901.type='1'
 
-# Копируем параметры обфускации из живого интерфейса
 for param in jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5; do
     val=$($AWG_BIN showconf "$AWG_IFACE" 2>/dev/null | grep -i "^${param}[[:space:]]*=" | head -n 1 | cut -d '=' -f 2 | tr -d ' ')
     if [ -n "$val" ]; then
@@ -192,14 +133,39 @@ for param in jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5; do
     fi
 done
 uci commit wireguard
-echo "  GL.iNet UI profile: Injected"
+echo "  GL.iNet UI profile injected"
+
+# Также сохраняем .conf для ручного импорта
+cat > "$AWG_DIR/client-router.conf" << EOF
+[Interface]
+PrivateKey = $CLI_PRIV
+Address = 10.1.1.2/32
+DNS = 1.1.1.1
+MTU = 1340
+Jc = 3
+Jmin = 50
+Jmax = 1000
+S1 = 75
+S2 = 75
+H1 = 1234567891
+H2 = 1234567892
+H3 = 1234567893
+H4 = 1234567894
+
+[Peer]
+PublicKey = $SRV_PUB
+Endpoint = 127.0.0.1:$WGS_PORT
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+EOF
+echo "  client-router.conf saved (для ручного импорта)"
 
 # =============================================================================
-echo "[6/9] Writing Mihomo config.yaml..."
+echo "[6/10] Writing Mihomo config.yaml..."
 # =============================================================================
 rm -f "$MIHOMO_DIR"/*.dat "$MIHOMO_DIR"/country.mmdb 2>/dev/null || true
 
-cat << YAML > "$MIHOMO_DIR/config.yaml"
+cat > "$MIHOMO_DIR/config.yaml" << YAML
 mixed-port: 7890
 allow-lan: true
 bind-address: '*'
@@ -261,76 +227,80 @@ rules:
   - IP-CIDR6,::1/128,DIRECT,no-resolve
   - MATCH,PROXY
 YAML
-echo "  config.yaml: written"
+echo "  config.yaml written"
 
 # =============================================================================
-echo "[7/9] Creating procd init script for Mihomo..."
+echo "[7/10] Installing native Mihomo binary & init scripts..."
 # =============================================================================
-# Источник: адаптировано из https://2clash.com.cn/clash-openwrt-mihomo-native/
-cat << 'INIT' > /etc/init.d/mihomo
+if [ ! -x /usr/bin/mihomo ]; then
+    MIHOMO_VER="v1.18.1"
+    MIHOMO_URL="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/mihomo-linux-arm64-${MIHOMO_VER}.gz"
+    echo "  Downloading Mihomo ${MIHOMO_VER}..."
+    curl -fL --max-time 60 "$MIHOMO_URL" -o /tmp/mihomo.gz || { echo "ERROR: mihomo download failed"; exit 1; }
+    gunzip -f /tmp/mihomo.gz
+    chmod +x /tmp/mihomo
+    mv /tmp/mihomo /usr/bin/mihomo
+fi
+echo "  /usr/bin/mihomo: present"
+
+# init.d для AWG (создаёт интерфейс и применяет конфиг)
+cat > /etc/init.d/amneziawg << 'INIT'
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=95
+STOP=10
+
+start_service() {
+    modprobe amneziawg 2>/dev/null
+    sleep 1
+    ip link show awg0 >/dev/null 2>&1 && ip link delete dev awg0
+    ip link add dev awg0 type amneziawg || return 1
+    awg setconf awg0 /etc/amnezia/awg0.conf
+    ip addr add 10.1.0.1/24 dev awg0 2>/dev/null || true
+    ip link set up dev awg0
+}
+stop_service() {
+    ip link delete dev awg0 2>/dev/null || true
+}
+INIT
+chmod +x /etc/init.d/amneziawg
+/etc/init.d/amneziawg enable
+
+# init.d для Mihomo
+cat > /etc/init.d/mihomo << 'INIT'
 #!/bin/sh /etc/rc.common
 USE_PROCD=1
 START=99
 STOP=01
-CONF=/etc/mihomo/config.yaml
-WORK_DIR=/etc/mihomo
 
 start_service() {
-    # Создаём TUN-устройство, если его нет
-    [ ! -c /dev/net/tun ] && {
-        mkdir -p /dev/net
-        mknod /dev/net/tun c 10 200
-        chmod 600 /dev/net/tun
-    }
+    [ ! -c /dev/net/tun ] && { mkdir -p /dev/net; mknod /dev/net/tun c 10 200; chmod 600 /dev/net/tun; }
     procd_open_instance
     procd_set_param command /usr/bin/mihomo
-    procd_append_param command -d "$WORK_DIR"
-    procd_append_param command -f "$CONF"
+    procd_append_param command -d /etc/mihomo
+    procd_append_param command -f /etc/mihomo/config.yaml
     procd_set_param pidfile /var/run/mihomo.pid
+    procd_set_param respawn
     procd_set_param stdout 1
     procd_set_param stderr 1
-    procd_set_param respawn
-    procd_set_param respawn_threshold 3
-    procd_set_param respawn_timeout 10
-    procd_set_param respawn_retry 5
     procd_close_instance
-}
-
-stop_service() {
-    rm -f /var/run/mihomo.pid
-}
-
-reload_service() {
-    stop
-    sleep 1
-    start
 }
 INIT
 chmod +x /etc/init.d/mihomo
-
 /etc/init.d/mihomo enable
-/etc/init.d/mihomo start
+/etc/init.d/mihomo restart
 sleep 5
 
-# Ожидание появления utun
-i=0
-while [ $i -lt 30 ]; do
-    ip link show utun >/dev/null 2>&1 && break
-    sleep 1; i=$((i+1))
-done
 if ip link show utun >/dev/null 2>&1; then
     ip link set up dev utun 2>/dev/null
-    sysctl -w net.ipv4.conf.utun.accept_local=1 >/dev/null 2>&1
-    sysctl -w net.ipv4.conf.utun.rp_filter=0 >/dev/null 2>&1
     echo "  utun: UP"
 else
-    echo "  WARN: utun did not appear. Check 'logread | grep mihomo'."
+    echo "  utun: WARN not appeared"
 fi
 
 # =============================================================================
-echo "[8/9] Configuring UCI network & firewall (Routing)..."
+echo "[8/10] Configuring routing & firewall..."
 # =============================================================================
-# Чистка старых правил
 for s in mihomo_rt_peer_main mihomo_rt_peer_200 mihomo_rt_peer_205 mihomo_rt_utun mihomo_rule_iif utun; do
     uci -q delete "network.$s"
 done
@@ -365,7 +335,6 @@ uci set network.mihomo_rule_iif.lookup='200'
 uci set network.mihomo_rule_iif.priority='50'
 uci commit network
 
-# Firewall
 for s in mihomo_fwd_wan mihomo_fwd_utun mihomo_fwd_ret mihomo_dns_udp mihomo_dns_tcp mihomo_lan_access utun; do
     uci -q delete "firewall.$s"
 done
@@ -427,7 +396,7 @@ uci set firewall.mihomo_lan_access.enabled='1'
 uci commit firewall
 
 # =============================================================================
-echo "[9/9] Applying network changes & final checks..."
+echo "[9/10] Applying sysctl & reloading services..."
 # =============================================================================
 for iface in all default lo "$AWG_IFACE" utun; do
     sysctl -w net.ipv4.conf.$iface.accept_local=1 >/dev/null 2>&1 || true
@@ -436,7 +405,7 @@ done
 
 touch /etc/sysctl.conf
 sed -i '/# BEGIN MIHOMO_SYSCTL/,/# END MIHOMO_SYSCTL/d' /etc/sysctl.conf
-cat << SYSCTL >> /etc/sysctl.conf
+cat >> /etc/sysctl.conf << SYSCTL
 # BEGIN MIHOMO_SYSCTL
 net.ipv4.conf.all.accept_local=1
 net.ipv4.conf.default.accept_local=1
@@ -451,65 +420,53 @@ net.ipv4.conf.utun.rp_filter=0
 # END MIHOMO_SYSCTL
 SYSCTL
 
-echo "  Reloading network & firewall..."
 timeout 30 /etc/init.d/network reload || true
-sleep 4
+sleep 3
 timeout 40 /etc/init.d/firewall reload || true
 sleep 3
-
-# Принудительный подъём utun и маршрутов
 ip link set up dev utun 2>/dev/null || true
 ifup utun 2>/dev/null || true
 sleep 2
 
-echo ""
-echo "=== Self-check ==="
-echo "  amneziawg-go: $(pgrep -f amneziawg-go >/dev/null && echo 'RUNNING' || echo 'DOWN')"
-echo "  mihomo:       $(pgrep -f '/usr/bin/mihomo' >/dev/null && echo 'RUNNING' || echo 'DOWN')"
-echo "  $AWG_IFACE:   $(ip link show $AWG_IFACE 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
-echo "  utun:         $(ip link show utun 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
-echo "  table 200:    $(ip route show table 200 | head -2 | tr '\n' ' ')"
-echo "  rule 50:      $(ip rule show | grep '50:' | head -1)"
+# =============================================================================
+echo "[10/10] WebUI, persistence & self-check..."
+# =============================================================================
+rm -rf "$MIHOMO_DIR/ui" && mkdir -p "$MIHOMO_DIR/ui"
+UI_URL="https://github.com/MetaCubeX/metacubexd/releases/latest/download/compressed-dist.tgz"
+if curl -fL --max-time 40 "$UI_URL" -o /tmp/ui.tgz 2>/dev/null || \
+   curl -fL -x http://127.0.0.1:7890 --max-time 40 "$UI_URL" -o /tmp/ui.tgz 2>/dev/null; then
+    tar -xzf /tmp/ui.tgz -C "$MIHOMO_DIR/ui" && rm -f /tmp/ui.tgz
+    find "$MIHOMO_DIR/ui" -type f -name "*.js" -exec sed -i "s|127\.0\.0\.1|${LAN_IP}|g" {} + 2>/dev/null
+    /etc/init.d/mihomo restart
+    sleep 3
+    echo "  WebUI: http://${LAN_IP}:9090/ui/"
+else
+    rm -f /tmp/ui.tgz; echo "  WebUI: FAILED to download"
+fi
 
-PROXY_IP=$(timeout 15 curl -x http://127.0.0.1:7890 -4 -s https://api.ipify.org 2>/dev/null || echo "TIMEOUT")
-echo "  proxy IP:     $PROXY_IP"
-
-# WebUI
-if [ "$AUTO_MODE" = "--auto" ]; then UI_ANS="y"
-else printf "\n>>> Download Metacubexd Web UI? (y/n): "; read -r UI_ANS; fi
-
-case "$UI_ANS" in
-    y|Y|yes|YES|д|Д)
-        rm -rf "$MIHOMO_DIR/ui" && mkdir -p "$MIHOMO_DIR/ui"
-        UI_URL="https://github.com/MetaCubeX/metacubexd/releases/latest/download/compressed-dist.tgz"
-        if curl -fL --max-time 40 "$UI_URL" -o /tmp/ui.tgz 2>/dev/null || \
-           curl -fL -x http://127.0.0.1:7890 --max-time 40 "$UI_URL" -o /tmp/ui.tgz 2>/dev/null; then
-            tar -xzf /tmp/ui.tgz -C "$MIHOMO_DIR/ui" && rm -f /tmp/ui.tgz
-            find "$MIHOMO_DIR/ui" -type f -name "*.js" -exec sed -i "s|127\.0\.0\.1|${LAN_IP}|g" {} + 2>/dev/null
-            /etc/init.d/mihomo restart 2>/dev/null
-            sleep 3
-            echo "  WebUI: http://${LAN_IP}:9090/ui/"
-        else
-            rm -f /tmp/ui.tgz; echo "  WebUI: FAILED to download"
-        fi ;;
-    *) echo "  WebUI skipped" ;;
-esac
-
-# Persistence
 touch /etc/sysupgrade.conf
-for item in /etc/mihomo /etc/amnezia /etc/sysctl.conf /etc/init.d/amneziawg-go /etc/init.d/mihomo; do
+for item in /etc/mihomo /etc/amnezia /etc/sysctl.conf /etc/init.d/amneziawg /etc/init.d/mihomo; do
     grep -qxF "$item" /etc/sysupgrade.conf 2>/dev/null || echo "$item" >> /etc/sysupgrade.conf
 done
-echo "  Paths added to /etc/sysupgrade.conf"
+
+echo ""
+echo "=== Self-check ==="
+echo "  kmod amneziawg: $(lsmod | grep -q amneziawg && echo LOADED || echo NOT)"
+echo "  $AWG_IFACE:     $(ip link show $AWG_IFACE 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
+echo "  mihomo:         $(pgrep -f '/usr/bin/mihomo' >/dev/null && echo RUNNING || echo DOWN)"
+echo "  utun:           $(ip link show utun 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
+echo "  table 200:      $(ip route show table 200 | head -2 | tr '\n' ' ')"
+echo "  rule 50:        $(ip rule show | grep '50:' | head -1)"
+PROXY_IP=$(timeout 15 curl -x http://127.0.0.1:7890 -4 -s https://api.ipify.org 2>/dev/null || echo "TIMEOUT")
+echo "  proxy IP:       $PROXY_IP"
 
 echo ""
 echo "============================================================"
-echo "  NATIVE SETUP COMPLETE (v6.0)"
+echo "  SETUP COMPLETE (v7.0, kernel AWG + native Mihomo)"
 echo "============================================================"
-echo "  WebUI: http://${LAN_IP}:9090/ui/"
-echo "  Proxy Test: curl -x http://${LAN_IP}:7890 https://api.ipify.org"
-echo "  Logs (AWG):  logread | grep amneziawg"
-echo "  Logs (Mihomo): logread | grep mihomo"
-echo "  Service control: /etc/init.d/amneziawg-go {start|stop|restart}"
-echo "                   /etc/init.d/mihomo {start|stop|restart}"
+echo "  WebUI:   http://${LAN_IP}:9090/ui/"
+echo "  Test:    curl -x http://127.0.0.1:7890 https://api.ipify.org"
+echo "  Service: /etc/init.d/amneziawg {start|stop|restart|status}"
+echo "           /etc/init.d/mihomo     {start|stop|restart|status}"
+echo "  Manual profile: $AWG_DIR/client-router.conf"
 echo "============================================================"
