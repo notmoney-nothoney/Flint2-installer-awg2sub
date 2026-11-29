@@ -1,22 +1,23 @@
 #!/bin/sh
 # =============================================================================
-# setup_native_awg.sh v9.2
+# setup_native_awg.sh v9.3
 # AmneziaWG (netifd proto) + native Mihomo, GL-MT6000 (OpenWrt 21.02)
 #
-# Изменения vs v9.1:
-#   - Подсеть AWG вынесена в переменные вверху файла (AWG_SRV_IP / AWG_CLI_IP).
-#   - Дефолт: 10.66.0.0/24 (штатный WG GL.iNet уже занял 10.1.0.0/24).
-#   - Переопределение из окружения:
-#       AWG_SRV_IP=10.77.0.1 AWG_CLI_IP=10.77.0.2 sh $0 "URL" --auto
-#   - LAN-маршрут в table 200 (mihomo_rt_lan), как в v9.1.
+# Изменения vs v9.2:
+#   - Проверка пакетов AWG: если чего-то нет — предложение установить
+#     через amneziawg-install.sh (--auto: ставит сам, без вопросов).
+#   - Умный выбор порта: если 51821 занят, перебирает 51830/51840/51850/51900.
+#     В --auto берёт первый свободный; в интерактиве спрашивает.
+#   - Перед выбором порта пытается освободить «висящий» awg0 от старого запуска.
+#   - Убран шум «Interface awg0 not found» (2>/dev/null на ifdown).
 # =============================================================================
 
 SUB_URL="$1"
 AUTO_MODE="$2"
 
 # --- Подсеть AWG (измените здесь, если нужно) --------------------------------
-AWG_SRV_IP="${AWG_SRV_IP:-10.66.0.1}"       # IP сервера awg0
-AWG_CLI_IP="${AWG_CLI_IP:-10.66.0.2}"       # IP клиента (телефон/mihomo)
+AWG_SRV_IP="${AWG_SRV_IP:-10.66.0.1}"
+AWG_CLI_IP="${AWG_CLI_IP:-10.66.0.2}"
 AWG_SRV_CIDR="${AWG_SRV_CIDR:-${AWG_SRV_IP}/24}"
 AWG_CLI_CIDR="${AWG_CLI_CIDR:-${AWG_CLI_IP}/32}"
 # -----------------------------------------------------------------------------
@@ -25,6 +26,7 @@ MIHOMO_DIR="/etc/mihomo"
 AWG_DIR="/etc/amnezia"
 AWG_IFACE="awg0"
 WGS_PORT="${WGS_PORT:-51821}"
+WGS_PORT_CANDIDATES="51821 51830 51840 51850 51900 51910"
 
 AWG_JC=3; AWG_JMIN=50; AWG_JMAX=1000
 AWG_S1=75; AWG_S2=75
@@ -38,26 +40,67 @@ pause_step() {
     read -r a; case "$a" in q|Q) echo "Aborted."; exit 0 ;; esac
 }
 
+ask_yes_no() {
+    # $1 = вопрос. Возврат 0 (yes) / 1 (no). В --auto всегда yes.
+    [ "$AUTO_MODE" = "--auto" ] && return 0
+    printf "%s [Y/n]: " "$1"
+    read -r a
+    case "$a" in n|N|no|NO|н|Н) return 1 ;; *) return 0 ;; esac
+}
+
+port_busy() {
+    netstat -lnup 2>/dev/null | grep -q ":$1\b"
+}
+
 # =============================================================================
-echo "[1/10] Dependencies & cleanup of previous installs..."
+echo "[1/12] Dependencies & cleanup of previous installs..."
 # =============================================================================
 opkg update >/dev/null 2>&1
 opkg install curl ca-bundle coreutils-nohup kmod-tun jq >/dev/null 2>&1
 
-opkg list-installed | grep -q kmod-amneziawg || { echo "ERROR: kmod-amneziawg not installed"; exit 1; }
-[ -f /lib/netifd/proto/amneziawg.sh ] || { echo "ERROR: /lib/netifd/proto/amneziawg.sh missing"; exit 1; }
+# --- Проверка пакетов AWG ---------------------------------------------------
+AWG_MISSING=0
+opkg list-installed 2>/dev/null | grep -q kmod-amneziawg || AWG_MISSING=1
+opkg list-installed 2>/dev/null | grep -q amneziawg-tools || AWG_MISSING=1
+[ -f /lib/netifd/proto/amneziawg.sh ] || AWG_MISSING=1
+command -v awg >/dev/null 2>&1 || AWG_MISSING=1
+
+if [ "$AWG_MISSING" = "1" ]; then
+    echo "  WARN: не все компоненты AmneziaWG установлены"
+    opkg list-installed 2>/dev/null | grep -q kmod-amneziawg || echo "        - kmod-amneziawg: MISSING"
+    opkg list-installed 2>/dev/null | grep -q amneziawg-tools || echo "        - amneziawg-tools: MISSING"
+    [ -f /lib/netifd/proto/amneziawg.sh ] || echo "        - /lib/netifd/proto/amneziawg.sh: MISSING"
+    command -v awg >/dev/null 2>&1 || echo "        - /usr/bin/awg: MISSING"
+
+    if ask_yes_no "Установить AmneziaWG через amneziawg-install.sh?"; then
+        echo "  Installing AmneziaWG via community script..."
+        if ! wget -qO- https://raw.githubusercontent.com/Slava-Shchipunov/awg-openwrt/refs/heads/master/amneziawg-install.sh | sh; then
+            echo "  WARN: amneziawg-install.sh завершился с ошибкой — проверьте вручную"
+        fi
+        # повторная проверка
+        opkg list-installed 2>/dev/null | grep -q kmod-amneziawg || { echo "ERROR: kmod-amneziawg так и не установился"; exit 1; }
+        command -v awg >/dev/null 2>&1 || { echo "ERROR: /usr/bin/awg так и не появился"; exit 1; }
+        [ -f /lib/netifd/proto/amneziawg.sh ] || { echo "ERROR: proto amneziawg не появился"; exit 1; }
+        echo "  AmneziaWG установлен"
+    else
+        echo "ERROR: AmneziaWG не установлен — установите вручную и перезапустите скрипт"
+        exit 1
+    fi
+fi
 
 AWG_BIN=$(command -v awg || command -v wg)
 [ -z "$AWG_BIN" ] && { echo "ERROR: awg/wg binary not found"; exit 1; }
 echo "  awg:      $AWG_BIN"
 echo "  proto:    /lib/netifd/proto/amneziawg.sh"
+echo "  kmod:     $(opkg list-installed | grep -E '^kmod-amneziawg' | awk '{print $3}')"
+echo "  tools:    $(opkg list-installed | grep -E '^amneziawg-tools' | awk '{print $3}')"
 
 modprobe amneziawg 2>/dev/null || true
 sleep 1
 lsmod | grep -q amneziawg && echo "  module:   loaded" || echo "  module:   WARN not loaded"
 
 if [ -f /etc/init.d/amneziawg ]; then
-    /etc/init.d/amneziawg stop  2>/dev/null
+    /etc/init.d/amneziawg stop    2>/dev/null
     /etc/init.d/amneziawg disable 2>/dev/null
     rm -f /etc/init.d/amneziawg
     echo "  removed:  /etc/init.d/amneziawg (конфликтовал с netifd)"
@@ -70,21 +113,62 @@ echo "  LAN IP:   $LAN_IP"
 echo "  WAN iface:$WAN_IFACE"
 echo "  AWG srv:  $AWG_SRV_CIDR  (клиент $AWG_CLI_CIDR)"
 
-if netstat -lnup 2>/dev/null | grep -q ":${WGS_PORT}\b"; then
-    echo "ERROR: порт ${WGS_PORT}/udp уже занят:"
-    netstat -lnup | grep ":${WGS_PORT}\b"
-    echo "Задайте другой: WGS_PORT=51830 sh $0 ..."
-    exit 1
+# --- Проверка и выбор порта -------------------------------------------------
+# Сначала попытаемся освободить «висящий» awg0 от предыдущего запуска
+if port_busy "$WGS_PORT" && ip link show "$AWG_IFACE" >/dev/null 2>&1; then
+    echo "  port $WGS_PORT/udp занят, но обнаружен $AWG_IFACE — пробую освободить..."
+    ifdown "$AWG_IFACE" 2>/dev/null
+    ip link delete dev "$AWG_IFACE" 2>/dev/null
+    sleep 2
+fi
+
+if port_busy "$WGS_PORT"; then
+    echo "  WARN: порт ${WGS_PORT}/udp занят (не нашим awg0):"
+    netstat -lnup 2>/dev/null | grep ":${WGS_PORT}\b" | sed 's/^/        /'
+    if [ -n "$WGS_PORT" ] && [ "${WGS_PORT}" != "" ] && [ "$WGS_PORT_OVERRIDE" = "1" ]; then
+        echo "ERROR: WGS_PORT=$WGS_PORT задан явно и занят. Выберите другой."
+        exit 1
+    fi
+
+    # Ищем альтернативу
+    NEW_PORT=""
+    for p in $WGS_PORT_CANDIDATES; do
+        [ "$p" = "$WGS_PORT" ] && continue
+        if ! port_busy "$p"; then
+            NEW_PORT="$p"
+            break
+        fi
+    done
+
+    if [ -z "$NEW_PORT" ]; then
+        echo "ERROR: все кандидаты заняты ($WGS_PORT_CANDIDATES). Освободите один вручную."
+        exit 1
+    fi
+
+    if [ "$AUTO_MODE" = "--auto" ]; then
+        WGS_PORT="$NEW_PORT"
+        echo "  auto: выбран свободный порт ${WGS_PORT}/udp"
+    else
+        echo "  Свободные кандидаты: $WGS_PORT_CANDIDATES"
+        printf "  Введите порт [%s]: " "$NEW_PORT"
+        read -r USER_PORT
+        [ -n "$USER_PORT" ] && NEW_PORT="$USER_PORT"
+        if port_busy "$NEW_PORT"; then
+            echo "ERROR: порт $NEW_PORT тоже занят"; exit 1
+        fi
+        WGS_PORT="$NEW_PORT"
+        echo "  выбран порт ${WGS_PORT}/udp"
+    fi
 fi
 echo "  port:     ${WGS_PORT}/udp free"
 
 # =============================================================================
-echo "[2/10] Preparing directories..."
+echo "[2/12] Preparing directories..."
 # =============================================================================
 mkdir -p "$MIHOMO_DIR" "$AWG_DIR" /etc/hotplug.d/iface
 
 # =============================================================================
-echo "[3/10] Generating keys & reference awg0.conf..."
+echo "[3/12] Generating keys & reference awg0.conf..."
 # =============================================================================
 SRV_PRIV=$(timeout 10 $AWG_BIN genkey)
 SRV_PUB=$(echo "$SRV_PRIV" | timeout 10 $AWG_BIN pubkey)
@@ -111,10 +195,10 @@ PublicKey = $CLI_PUB
 AllowedIPs = $AWG_CLI_CIDR
 PersistentKeepalive = 25
 EOF
-echo "  reference: $AWG_DIR/awg0.conf (srv $AWG_SRV_CIDR, cli $AWG_CLI_CIDR)"
+echo "  reference: $AWG_DIR/awg0.conf (srv $AWG_SRV_CIDR, cli $AWG_CLI_CIDR, port $WGS_PORT)"
 
 # =============================================================================
-echo "[4/10] Bringing up awg0 via netifd (proto 'amneziawg')..."
+echo "[4/12] Bringing up awg0 via netifd (proto 'amneziawg')..."
 # =============================================================================
 ifdown "$AWG_IFACE" 2>/dev/null || true
 ip link delete dev "$AWG_IFACE" 2>/dev/null || true
@@ -153,11 +237,16 @@ if ! awg show "$AWG_IFACE" 2>/dev/null | grep -qF "$AWG_CLI_IP"; then
     awg show "$AWG_IFACE"
     exit 1
 fi
-echo "  $AWG_IFACE: UP (peer $AWG_CLI_CIDR)"
+ACTUAL_PORT=$(awg show "$AWG_IFACE" 2>/dev/null | awk '/listening port:/{print $3}')
+if [ "$ACTUAL_PORT" != "$WGS_PORT" ]; then
+    echo "  WARN: awg0 слушает на $ACTUAL_PORT, ожидался $WGS_PORT"
+    WGS_PORT="$ACTUAL_PORT"
+fi
+echo "  $AWG_IFACE: UP (peer $AWG_CLI_CIDR, port $WGS_PORT)"
 pause_step "awg0 up"
 
 # =============================================================================
-echo "[5/10] UI profile + phone.conf generation..."
+echo "[5/12] UI profile + phone.conf generation..."
 # =============================================================================
 uci -q delete wireguard.group_9901
 uci -q delete wireguard.peer_9901
@@ -234,7 +323,7 @@ esac
 pause_step "UI + phone.conf ready"
 
 # =============================================================================
-echo "[6/10] Writing Mihomo config.yaml..."
+echo "[6/12] Writing Mihomo config.yaml..."
 # =============================================================================
 rm -f "$MIHOMO_DIR"/*.dat "$MIHOMO_DIR"/country.mmdb 2>/dev/null || true
 
@@ -303,7 +392,7 @@ YAML
 echo "  config.yaml: written"
 
 # =============================================================================
-echo "[7/10] Mihomo binary + init.d + hotplug..."
+echo "[7/12] Mihomo binary + init.d + hotplug..."
 # =============================================================================
 if [ ! -x /usr/bin/mihomo ]; then
     MIHOMO_VER="v1.19.0"
@@ -312,7 +401,7 @@ if [ ! -x /usr/bin/mihomo ]; then
     curl -fL --max-time 90 "$MIHOMO_URL" -o /tmp/mihomo.gz || { echo "ERROR: mihomo download failed"; exit 1; }
     gunzip -f /tmp/mihomo.gz && chmod +x /tmp/mihomo && mv /tmp/mihomo /usr/bin/mihomo
 fi
-echo "  /usr/bin/mihomo: present"
+echo "  /usr/bin/mihomo: $(/usr/bin/mihomo -v 2>/dev/null | head -1)"
 
 cat > /etc/init.d/mihomo << 'INIT'
 #!/bin/sh /etc/rc.common
@@ -358,7 +447,7 @@ chmod +x /etc/hotplug.d/iface/50-awg0-rule
 echo "  hotplug:  /etc/hotplug.d/iface/50-awg0-rule"
 
 # =============================================================================
-echo "[8/10] Routing & firewall..."
+echo "[8/12] Routing & firewall..."
 # =============================================================================
 LAN_PREFIX=$(echo "$LAN_IP" | awk -F. '{print $1"."$2"."$3}')
 LAN_SUBNET="${LAN_PREFIX}.0/24"
@@ -464,7 +553,7 @@ uci set firewall.@rule[-1].enabled='1'
 uci commit firewall
 
 # =============================================================================
-echo "[9/10] sysctl & reload..."
+echo "[9/12] sysctl & reload..."
 # =============================================================================
 for i in awg0 utun; do
     sysctl -w net.ipv4.conf.$i.accept_local=1 >/dev/null 2>&1 || true
@@ -493,7 +582,7 @@ ifup utun 2>/dev/null || true
 sleep 2
 
 # =============================================================================
-echo "[10/10] WebUI, persistence & self-check..."
+echo "[10/12] WebUI..."
 # =============================================================================
 rm -rf "$MIHOMO_DIR/ui" && mkdir -p "$MIHOMO_DIR/ui"
 UI_URL="https://github.com/MetaCubeX/metacubexd/releases/latest/download/compressed-dist.tgz"
@@ -508,24 +597,31 @@ else
     rm -f /tmp/ui.tgz; echo "  WebUI: FAILED to download"
 fi
 
+# =============================================================================
+echo "[11/12] Persistence..."
+# =============================================================================
 touch /etc/sysupgrade.conf
 sed -i '\#^/etc/init.d/amneziawg$#d' /etc/sysupgrade.conf
 for item in /etc/mihomo /etc/amnezia /etc/sysctl.conf /etc/init.d/mihomo /etc/hotplug.d/iface/50-awg0-rule; do
     grep -qxF "$item" /etc/sysupgrade.conf 2>/dev/null || echo "$item" >> /etc/sysupgrade.conf
 done
+echo "  sysupgrade.conf updated"
 
+# =============================================================================
+echo "[12/12] Self-check..."
+# =============================================================================
 echo ""
 echo "=== Self-check ==="
 echo "  AWG subnet:     srv=$AWG_SRV_CIDR  cli=$AWG_CLI_CIDR"
 echo "  kmod amneziawg: $(lsmod | grep -q amneziawg && echo LOADED || echo NOT)"
 echo "  $AWG_IFACE:      $(ip link show $AWG_IFACE 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
-echo "  listen port:    $(awg show $AWG_IFACE 2>/dev/null | awk '/listening port:/{print $3}')"
+echo "  listen port:    $(awg show $AWG_IFACE 2>/dev/null | awk '/listening port:/{print $3}') (запрошен $WGS_PORT)"
 echo "  peer:           $(awg show $AWG_IFACE 2>/dev/null | grep -c '^peer:') peer(s)"
 echo "  handshake:      $(awg show $AWG_IFACE 2>/dev/null | grep -c 'latest handshake')"
 echo "  mihomo:         $(pgrep -f '/usr/bin/mihomo' >/dev/null && echo RUNNING || echo DOWN)"
 echo "  utun:           $(ip link show utun 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
 echo "  rule 50:        $(ip rule show | grep '50:' | head -1)"
-echo "  Allow-AWG-WAN:  $(uci show firewall | grep -c "name='Allow-AWG-WAN'") rule(s)"
+echo "  Allow-AWG-WAN:  $(uci show firewall | grep -c "name='Allow-AWG-WAN'") rule(s), dest_port=$(uci show firewall | awk -F"'" '/Allow-AWG-WAN/{getline; if($0~/dest_port/)print $2}')"
 echo ""
 echo "  --- table 200 ---"
 ip route show table 200 | sed 's/^/    /'
@@ -534,7 +630,7 @@ echo "  --- LAN-route check ---"
 if ip route show table 200 | grep -q "dev br-lan"; then
     echo "    LAN route: OK ($(ip route show table 200 | awk '/br-lan/{print $1}' | head -1))"
 else
-    echo "    LAN route: MISSING (проверьте network.mihomo_rt_lan и /etc/init.d/network reload)"
+    echo "    LAN route: MISSING (проверьте network.mihomo_rt_lan)"
 fi
 echo ""
 PROXY_IP=$(timeout 15 curl -x http://127.0.0.1:7890 -4 -s https://api.ipify.org 2>/dev/null || echo "TIMEOUT")
@@ -542,11 +638,12 @@ echo "  proxy IP:       $PROXY_IP"
 
 echo ""
 echo "============================================================"
-echo "  SETUP COMPLETE (v9.2)"
+echo "  SETUP COMPLETE (v9.3)"
 echo "============================================================"
 echo "  WebUI:          http://${LAN_IP}:9090/ui/"
 echo "  Proxy test:     curl -x http://127.0.0.1:7890 https://api.ipify.org"
 echo "  AWG subnet:     srv $AWG_SRV_CIDR, cli $AWG_CLI_CIDR"
+echo "  AWG port:       ${WGS_PORT}/udp"
 echo "  Phone (LAN):    $AWG_DIR/phone.conf      → ${LAN_IP}:${WGS_PORT}"
 echo "  Phone (WAN):    $AWG_DIR/phone-wan.conf  → ${WAN_IP_TMP:-<WAN>}:${WGS_PORT}"
 echo "  LAN via AWG:    ${LAN_SUBNET} → br-lan (table 200)"
