@@ -18,8 +18,8 @@ AUTO_MODE="$2"
 # --- Подсеть AWG (измените здесь, если нужно) --------------------------------
 AWG_SRV_IP="${AWG_SRV_IP:-10.66.0.1}"
 AWG_CLI_IP="${AWG_CLI_IP:-10.66.0.2}"
-AWG_SRV_CIDR="${AWG_SRV_CIDR:-${AWG_SRV_IP}/32}"
-AWG_CLI_CIDR="${AWG_CLI_CIDR:-${AWG_CLI_IP}/32}"
+AWG_SRV_CIDR="${AWG_SRV_CIDR:-${AWG_SRV_IP}/24}"
+AWG_CLI_CIDR="${AWG_CLI_CIDR:-${AWG_CLI_IP}/24}"
 # -----------------------------------------------------------------------------
 
 MIHOMO_DIR="/etc/mihomo"
