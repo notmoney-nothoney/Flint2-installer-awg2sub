@@ -17,7 +17,7 @@ AUTO_MODE="$2"
 AWG_SRV_IP="${AWG_SRV_IP:-10.66.0.1}"
 AWG_ROUTER_IP="${AWG_ROUTER_IP:-10.66.0.2}"
 AWG_PHONE_IP="${AWG_PHONE_IP:-10.66.0.3}"
-AWG_SRV_CIDR="${AWG_SRV_CIDR:-${AWG_SRV_IP}/24}"
+AWG_SRV_CIDR="${AWG_SRV_CIDR:-${AWG_SRV_IP}/32}"
 AWG_ROUTER_CIDR="${AWG_ROUTER_CIDR:-${AWG_ROUTER_IP}/32}"
 AWG_PHONE_CIDR="${AWG_PHONE_CIDR:-${AWG_PHONE_IP}/32}"
 # -----------------------------------------------------------------------------
