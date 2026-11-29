@@ -1,351 +1,218 @@
 #!/bin/sh
 # =============================================================================
-# uninstall_awg_sub.sh — полный откат setup_awg_sub.sh
+# cleanup_native_awg.sh v1.0
+# Полное удаление следов setup_native_awg.sh (v9.x)
 #
-# Удаляет всё, что добавил installer:
-#   - Mihomo (бинарник, конфиг, init-скрипт, WebUI)
-#   - peer_router, peer_9901, group_9901 (WireGuard-профиль в морде)
-#   - UCI: network.utun / awg_sub_*, firewall.utun / awg_sub_*
-#   - sysctl-блок AWG_SUB_SYSCTL
-#   - legacy: /etc/firewall.user AWG_SUB_RULES, hotplug 99-awg-sub-restore
-#   - kernel: ip rules/routes/iptables/utun
-#
-# НЕ трогает: GL.iNet штатное — wgserver, wgclient1, awg1, wgclient2,
-#             iptables LOCAL_POLICY / VPN_PREROUTING_HOOK / TUNNEL*,
-#             ipset, fwmark-правила 0x8000, таблицы 9910/1001/1002/16800.
-#
-# Usage: sh uninstall_awg_sub.sh [--yes] [--full] [--help]
-#   --yes,  -y   без вопросов (для automation)
-#   --full       также удалить wireguard_server.main_server (stock WG-сервер)
-#   --help, -h   справка
+# Usage:
+#   sh cleanup_native_awg.sh                            # интерактивно
+#   sh cleanup_native_awg.sh --auto                     # без пауз
+#   sh cleanup_native_awg.sh --all                      # + purge пакетов и установщика
+#   sh cleanup_native_awg.sh --purge-packages           # + удалить amneziawg-tools/kmod
+#   sh cleanup_native_awg.sh --purge-installer          # + удалить /root/setup_*.sh
 # =============================================================================
 
-YES=0
-FULL=0
-for arg in "$@"; do
-    case "$arg" in
-        --yes|-y)  YES=1 ;;
-        --full)    FULL=1 ;;
-        --help|-h)
-            sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
-            exit 0
-            ;;
+AUTO=0
+PURGE_PKGS=0
+PURGE_INSTALLER=0
+for a in "$@"; do
+    case "$a" in
+        --auto) AUTO=1 ;;
+        --purge-packages) PURGE_PKGS=1 ;;
+        --purge-installer) PURGE_INSTALLER=1 ;;
+        --all) AUTO=1; PURGE_PKGS=1; PURGE_INSTALLER=1 ;;
     esac
 done
 
-ask() {
-    if [ "$YES" = "1" ]; then return 0; fi
-    printf "%s (y/N): " "$1"
-    read -r ans
-    case "$ans" in
-        y|Y|yes|YES|д|Д) return 0 ;;
-        *) return 1 ;;
-    esac
+pause_step() {
+    [ "$AUTO" = "1" ] && return 0
+    printf "\n>>> [PAUSE] %s (Enter=continue, q=abort): " "$1"
+    read -r a; case "$a" in q|Q) echo "Aborted."; exit 0 ;; esac
 }
 
 # =============================================================================
-echo "=========================================================="
-echo "  ROLLBACK: AmneziaWG + Mihomo + peer_router"
-echo "=========================================================="
-echo ""
-echo "WILL REMOVE:"
-echo "  files:  /usr/bin/mihomo, /etc/mihomo/, /etc/init.d/mihomo"
-echo "          /root/router-local.conf"
-echo "  UCI:    network.utun, network.awg_sub_*"
-echo "          firewall.utun, firewall.awg_sub_*"
-echo "          wireguard_server.peer_router"
-echo "          wireguard.peer_9901, wireguard.group_9901"
-echo "  legacy: /etc/firewall.user AWG_SUB_RULES block"
-echo "          /etc/hotplug.d/iface/99-awg-sub-restore"
-echo "  sysctl: block AWG_SUB_SYSCTL"
-echo "  kernel: ip rules iif wgserver → 200, routes table 200,"
-echo "          utun interface, iptables RETURN/REDIRECT/MASQUERADE for wgserver↔utun"
-[ "$FULL" = "1" ] && echo "  FULL:   wireguard_server.main_server + network.wgserver + firewall.wgserver*"
-echo ""
-echo "WILL KEEP (GL.iNet stock):"
-echo "  wgserver, wgclient1, wgclient2, awg1"
-echo "  LOCAL_POLICY / VPN_PREROUTING_HOOK / TUNNEL* / ipset / fwmark 0x8000"
-echo "  таблицы 9910 / 1001 / 1002 / 16800"
-echo "=========================================================="
-echo ""
+echo "[1/8] Stopping mihomo service..."
+# =============================================================================
+/etc/init.d/mihomo stop     2>/dev/null
+/etc/init.d/mihomo disable  2>/dev/null
+rm -f /etc/init.d/mihomo
 
-if ! ask "Proceed with rollback?"; then echo "Aborted."; exit 0; fi
-
-# =============================================================================
-# 0. Бэкап текущего состояния в /tmp (перед изменениями)
-# =============================================================================
-echo "[0/8] Backing up current state to /tmp/awg_uninstall_backup/..."
-BK="/tmp/awg_uninstall_backup"
-mkdir -p "$BK"
-ip rule show    > "$BK/ip_rule.txt"   2>/dev/null
-ip route show   > "$BK/ip_route.txt"  2>/dev/null
-ip route show table 200 > "$BK/rt200.txt" 2>/dev/null
-iptables-save   > "$BK/iptables.txt"  2>/dev/null
-ip6tables-save  > "$BK/ip6tables.txt" 2>/dev/null
-uci export network          > "$BK/uci_network.txt"          2>/dev/null
-uci export firewall         > "$BK/uci_firewall.txt"         2>/dev/null
-uci export wireguard        > "$BK/uci_wireguard.txt"        2>/dev/null
-uci export wireguard_server > "$BK/uci_wireguard_server.txt" 2>/dev/null
-[ -f /etc/sysctl.conf ]        && cp /etc/sysctl.conf        "$BK/" 2>/dev/null
-[ -f /etc/sysupgrade.conf ]    && cp /etc/sysupgrade.conf    "$BK/" 2>/dev/null
-[ -f /etc/firewall.user ]      && cp /etc/firewall.user      "$BK/" 2>/dev/null
-echo "  backup dir: $BK"
-
-# =============================================================================
-# 1. Останавливаем и убиваем Mihomo
-# =============================================================================
-echo "[1/8] Stopping Mihomo..."
-if [ -x /etc/init.d/mihomo ]; then
-    /etc/init.d/mihomo stop 2>/dev/null
-    /etc/init.d/mihomo disable 2>/dev/null
-fi
-pkill -x mihomo 2>/dev/null
-sleep 1
-pkill -9 -x mihomo 2>/dev/null
-# Убедиться что процесс мёртв
-if pgrep -x mihomo >/dev/null 2>&1; then
-    echo "  WARNING: mihomo still running, sending SIGKILL..."
-    kill -9 $(pgrep -x mihomo) 2>/dev/null
-    sleep 1
-fi
+# добиваем остатки процессов (procd respawn мог поднять новый)
+for i in 1 2 3; do
+    pkill -f '/usr/bin/mihomo' 2>/dev/null && sleep 1 || break
+done
+rm -f /var/run/mihomo.pid
 echo "  mihomo stopped"
 
 # =============================================================================
-# 2. Удаляем файлы Mihomo
+echo "[2/8] Removing ip rule 50 and bringing down awg0/utun..."
 # =============================================================================
-echo "[2/8] Removing Mihomo files..."
-rm -f /etc/init.d/mihomo
-rm -f /usr/bin/mihomo
-rm -rf /etc/mihomo
-rm -f /root/router-local.conf
-# Подчистим возможные временные
-rm -f /tmp/mihomo /tmp/mihomo.gz /tmp/ui.tgz
-echo "  done"
-
-# =============================================================================
-# 3. Удаляем legacy-артефакты (firewall.user + hotplug)
-# =============================================================================
-echo "[3/8] Removing legacy artifacts..."
-if [ -f /etc/firewall.user ]; then
-    sed -i '/# BEGIN AWG_SUB_RULES/,/# END AWG_SUB_RULES/d' /etc/firewall.user
-    echo "  - firewall.user AWG_SUB_RULES block"
-fi
-if [ -f /etc/hotplug.d/iface/99-awg-sub-restore ]; then
-    rm -f /etc/hotplug.d/iface/99-awg-sub-restore
-    echo "  - hotplug 99-awg-sub-restore"
-fi
-
-# =============================================================================
-# 4. Удаляем sysctl-блок
-# =============================================================================
-echo "[4/8] Removing sysctl block..."
-if [ -f /etc/sysctl.conf ] && grep -q "# BEGIN AWG_SUB_SYSCTL" /etc/sysctl.conf 2>/dev/null; then
-    sed -i '/# BEGIN AWG_SUB_SYSCTL/,/# END AWG_SUB_SYSCTL/d' /etc/sysctl.conf
-    sysctl -p /etc/sysctl.conf >/dev/null 2>&1
-    echo "  - AWG_SUB_SYSCTL block removed"
-fi
-# Восстанавливаем rp_filter/accept_local на wgserver в default
-sysctl -w net.ipv4.conf.wgserver.rp_filter=1 >/dev/null 2>&1
-sysctl -w net.ipv4.conf.wgserver.accept_local=0 >/dev/null 2>&1
-
-# =============================================================================
-# 5. Удаляем UCI: network
-# =============================================================================
-echo "[5/8] Removing UCI network sections..."
-for s in \
-    utun \
-    awg_sub_rt_peer \
-    awg_sub_rt_peer_9910 \
-    awg_sub_rt_peer_200 \
-    awg_sub_rt_utun \
-    awg_sub_rule_iif \
-    awg_sub_rule_mark
-do
-    if uci -q get "network.$s" >/dev/null 2>&1; then
-        uci -q delete "network.$s"
-        echo "  - network.$s"
-    fi
+while ip rule show 2>/dev/null | grep -q '50:.*iif awg0'; do
+    ip rule del iif awg0 lookup 200 priority 50 2>/dev/null || break
 done
 
-# network.wgserver — НЕ трогаем (stock GL.iNet), кроме --full
+# корректно опускаем через netifd (пока UCI ещё на месте)
+ifdown awg0 2>/dev/null || true
+ifdown utun 2>/dev/null || true
+sleep 1
+
+# принудительно, если что-то осталось
+ip link delete dev awg0 2>/dev/null || true
+ip link delete dev utun 2>/dev/null || true
+echo "  awg0/utun down, rule 50 removed"
 
 # =============================================================================
-# 6. Удаляем UCI: firewall
+echo "[3/8] Removing hotplug rule..."
 # =============================================================================
-echo "[6/8] Removing UCI firewall sections..."
-for s in \
-    utun \
-    awg_sub_fwd_wan \
-    awg_sub_fwd_utun \
-    awg_sub_fwd_ret \
-    awg_sub_mangle_pre \
-    awg_sub_mangle_out \
-    awg_sub_mss \
-    awg_sub_dns_udp \
-    awg_sub_dns_tcp
-do
-    if uci -q get "firewall.$s" >/dev/null 2>&1; then
-        uci -q delete "firewall.$s"
-        echo "  - firewall.$s"
-    fi
+rm -f /etc/hotplug.d/iface/50-awg0-rule
+echo "  hotplug removed"
+
+# =============================================================================
+echo "[4/8] Cleaning UCI network..."
+# =============================================================================
+for s in awg0 awg0_client utun \
+         mihomo_rt_peer_main mihomo_rt_peer_200 mihomo_rt_peer_205 \
+         mihomo_rt_utun mihomo_rt_lan mihomo_rule_iif; do
+    uci -q delete "network.$s"
 done
-
-# =============================================================================
-# 7. Удаляем WireGuard-профиль и peer_router
-# =============================================================================
-echo "[7/8] Removing wireguard client profile & peer_router..."
-for s in peer_9901 group_9901; do
-    if uci -q get "wireguard.$s" >/dev/null 2>&1; then
-        uci -q delete "wireguard.$s"
-        echo "  - wireguard.$s"
-    fi
-done
-if uci -q get wireguard_server.peer_router >/dev/null 2>&1; then
-    uci -q delete wireguard_server.peer_router
-    echo "  - wireguard_server.peer_router"
-fi
-
-if [ "$FULL" = "1" ]; then
-    echo ""
-    echo "  --full: также удаляем stock WG-сервер?"
-    if ask "  Remove wireguard_server.main_server + network.wgserver + firewall.wgserver*?"; then
-        for s in main_server; do
-            if uci -q get "wireguard_server.$s" >/dev/null 2>&1; then
-                uci -q delete "wireguard_server.$s"
-                echo "  - wireguard_server.$s"
-            fi
-        done
-        for s in wgserver; do
-            if uci -q get "network.$s" >/dev/null 2>&1; then
-                uci -q delete "network.$s"
-                echo "  - network.$s"
-            fi
-        done
-        for s in wgserver wgserver_allow wgserver2wan wgserver2lan; do
-            if uci -q get "firewall.$s" >/dev/null 2>&1; then
-                uci -q delete "firewall.$s"
-                echo "  - firewall.$s"
-            fi
-        done
-    fi
-fi
-
 uci commit network
-uci commit firewall
+echo "  network cleaned"
+
+# =============================================================================
+echo "[5/8] Cleaning UCI wireguard profiles (GL.iNet UI)..."
+# =============================================================================
+uci -q delete wireguard.group_9901
+uci -q delete wireguard.peer_9901
 uci commit wireguard
-uci commit wireguard_server
+echo "  wireguard profiles cleaned"
 
 # =============================================================================
-# 8. Чистим /etc/sysupgrade.conf
+echo "[6/8] Cleaning UCI firewall..."
 # =============================================================================
-echo "[8/8] Cleaning /etc/sysupgrade.conf..."
-if [ -f /etc/sysupgrade.conf ]; then
-    for item in \
-        "/root/router-local.conf" \
-        "/etc/mihomo" \
-        "/etc/init.d/mihomo" \
-        "/etc/sysctl.conf" \
-        "/usr/bin/mihomo" \
-        "/etc/firewall.user" \
-        "/etc/hotplug.d/iface/99-awg-sub-restore"
-    do
-        # экранируем '/' в sed-разделителе через '|'
-        sed -i "\|^${item}$|d" /etc/sysupgrade.conf 2>/dev/null
-    done
-    echo "  done"
-fi
-
-# =============================================================================
-# Kernel cleanup — вычищаем то, что старое (hotplug/firewall.user) могло оставить,
-# и что не удалится через перезапуск сервисов
-# =============================================================================
-echo ""
-echo "Cleaning kernel state (ip rules/routes/iptables/utun)..."
-
-# --- ip rules (только наши) ---
-# iif wgserver → 200 — наш
-while ip rule show | grep -q "from all iif wgserver lookup 200"; do
-    ip rule del iif wgserver lookup 200 2>/dev/null || break
+for s in awg0 utun \
+         mihomo_fwd_wan mihomo_fwd_utun mihomo_fwd_ret \
+         mihomo_dns_udp mihomo_dns_tcp mihomo_lan_access; do
+    uci -q delete "firewall.$s"
 done
 
-# fwmark 0x8000 — НЕ трогаем, это GL.iNet-территория (приоритет 10/40/6000)
+# Allow-AWG-WAN по имени (индексы могут быть любыми)
+while uci show firewall 2>/dev/null | grep -q "\.name='Allow-AWG-WAN'"; do
+    N=$(uci show firewall 2>/dev/null | grep -oE "firewall\.@rule\[[0-9]+\]\.name='Allow-AWG-WAN'" | head -1 | grep -oE '\[[0-9]+\]' | tr -d '[]')
+    [ -z "$N" ] && break
+    uci -q delete "firewall.@rule[$N]"
+done
+uci commit firewall
+echo "  firewall cleaned"
 
-# --- routes ---
-ip route del 10.1.1.2/32 dev wgserver table 200 2>/dev/null
-ip route del default dev utun table 200 2>/dev/null
-ip route del 10.1.1.2/32 dev wgserver table 9910 2>/dev/null
-ip route del 10.1.1.2/32 dev wgserver 2>/dev/null
+# =============================================================================
+echo "[7/8] Removing files & persistence entries..."
+# =============================================================================
+rm -rf /etc/mihomo /etc/amnezia
+rm -f /usr/bin/mihomo /var/run/mihomo.pid /tmp/mihomo.gz /tmp/ui.tgz
 
-# --- iptables: legacy leftovers от /etc/firewall.user (while -C защищает от повторов) ---
-clean_rule() {
-    tbl="$1"; chain="$2"; shift 2
-    while iptables -t "$tbl" -C "$chain" "$@" 2>/dev/null; do
-        iptables -t "$tbl" -D "$chain" "$@" 2>/dev/null || break
+# sysctl block внутри файла
+sed -i '/# BEGIN MIHOMO_SYSCTL/,/# END MIHOMO_SYSCTL/d' /etc/sysctl.conf
+
+# записи в sysupgrade.conf
+if [ -f /etc/sysupgrade.conf ]; then
+    for item in /etc/mihomo /etc/amnezia /etc/sysctl.conf \
+                /etc/init.d/mihomo /etc/hotplug.d/iface/50-awg0-rule; do
+        sed -i "\#^${item}\$#d" /etc/sysupgrade.conf
     done
-}
+fi
+echo "  files & sysupgrade.conf cleaned"
 
-clean_rule mangle OUTPUT -o wgserver -j RETURN
-clean_rule mangle PREROUTING -i wgserver -j RETURN
-clean_rule filter FORWARD -i wgserver -o utun -j ACCEPT
-clean_rule filter FORWARD -i utun -o wgserver -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-clean_rule nat PREROUTING -i wgserver -p udp --dport 53 -j REDIRECT --to-ports 1053
-clean_rule nat PREROUTING -i wgserver -p tcp --dport 53 -j REDIRECT --to-ports 1053
-clean_rule nat POSTROUTING -o utun -j MASQUERADE
+# =============================================================================
+echo "[8/8] Reloading network & firewall..."
+# =============================================================================
+/etc/init.d/network reload  2>/dev/null
+sleep 2
+/etc/init.d/firewall reload 2>/dev/null
+echo "  reloaded"
 
-# --- utun (мог остаться, если mihomo был убит SIGKILL) ---
-if ip link show utun >/dev/null 2>&1; then
-    ip link set utun down 2>/dev/null
-    ip link del utun 2>/dev/null && echo "  - utun interface removed"
+# =============================================================================
+# Optional purge
+# =============================================================================
+if [ "$PURGE_PKGS" = "1" ]; then
+    echo ""
+    echo "[purge] Removing AmneziaWG packages..."
+    opkg remove amneziawg-tools kmod-amneziawg 2>/dev/null
+    rm -f /lib/netifd/proto/amneziawg.sh
+    echo "  packages removed"
+fi
+
+if [ "$PURGE_INSTALLER" = "1" ]; then
+    echo ""
+    echo "[purge] Removing installer scripts..."
+    rm -f /root/setup_awg_sub.sh /root/setup_native_awg.sh
+    echo "  installer removed"
 fi
 
 # =============================================================================
-# Финальный reload
+# Verification
 # =============================================================================
 echo ""
-echo "Reloading network and firewall..."
-/etc/init.d/network restart
-sleep 2
-/etc/init.d/firewall reload
+echo "=== Verification ==="
+LEFT=0
 
-# =============================================================================
-# Финальная проверка — что осталось, что ушло
-# =============================================================================
-echo ""
-echo "=========================================================="
-echo "  VERIFY (should all be empty):"
-echo "=========================================================="
-
-check_empty() {
-    out=$(eval "$1" 2>/dev/null)
-    if [ -z "$out" ]; then
-        echo "  OK   $2"
-    else
-        echo "  WARN $2"
-        echo "$out" | sed 's/^/       /'
+check_uci() {
+    if uci -q get "$1" >/dev/null 2>&1; then
+        echo "  LEFTOVER: $1"
+        LEFT=1
     fi
 }
-check_empty "ip rule show | grep 'iif wgserver'"        "no 'iif wgserver' ip rule"
-check_empty "ip route show table 200 | grep -v '^$'"    "table 200 empty"
-check_empty "ip link show utun 2>/dev/null"             "utun interface gone"
-check_empty "pgrep -x mihomo"                           "no mihomo process"
-check_empty "ls /etc/mihomo 2>/dev/null"                "/etc/mihomo removed"
-check_empty "ls /usr/bin/mihomo 2>/dev/null"            "/usr/bin/mihomo removed"
-check_empty "uci -q show network | grep awg_sub"        "no network.awg_sub_*"
-check_empty "uci -q show firewall | grep awg_sub"       "no firewall.awg_sub_*"
-check_empty "uci -q get wireguard.peer_9901"            "no wireguard.peer_9901"
-check_empty "uci -q get wireguard_server.peer_router"   "no wireguard_server.peer_router"
-check_empty "iptables -t mangle -S | grep 'o wgserver.*RETURN'" "no legacy mangle OUTPUT RETURN"
-check_empty "iptables -t mangle -S | grep 'i wgserver.*RETURN'" "no legacy mangle PREROUTING RETURN"
-check_empty "iptables -t nat -S | grep 'to-ports 1053'"         "no legacy dns redirect"
-check_empty "iptables -t nat -S | grep 'o utun.*MASQUERADE'"    "no legacy utun MASQUERADE"
+
+for s in awg0 awg0_client utun \
+         mihomo_rt_peer_main mihomo_rt_peer_200 mihomo_rt_peer_205 \
+         mihomo_rt_utun mihomo_rt_lan mihomo_rule_iif; do
+    check_uci "network.$s"
+done
+for s in awg0 utun mihomo_fwd_wan mihomo_fwd_utun mihomo_fwd_ret \
+         mihomo_dns_udp mihomo_dns_tcp mihomo_lan_access; do
+    check_uci "firewall.$s"
+done
+check_uci "wireguard.peer_9901"
+check_uci "wireguard.group_9901"
+
+uci show firewall 2>/dev/null | grep -q "\.name='Allow-AWG-WAN'" && { echo "  LEFTOVER: Allow-AWG-WAN"; LEFT=1; }
+
+[ -d /etc/mihomo ] && { echo "  LEFTOVER: /etc/mihomo"; LEFT=1; }
+[ -d /etc/amnezia ] && { echo "  LEFTOVER: /etc/amnezia"; LEFT=1; }
+[ -f /etc/init.d/mihomo ] && { echo "  LEFTOVER: /etc/init.d/mihomo"; LEFT=1; }
+[ -f /etc/hotplug.d/iface/50-awg0-rule ] && { echo "  LEFTOVER: /etc/hotplug.d/iface/50-awg0-rule"; LEFT=1; }
+[ -x /usr/bin/mihomo ] && { echo "  LEFTOVER: /usr/bin/mihomo"; LEFT=1; }
+ip link show awg0 2>/dev/null | grep -q . && { echo "  LEFTOVER: awg0 interface"; LEFT=1; }
+ip link show utun 2>/dev/null | grep -q . && { echo "  LEFTOVER: utun interface"; LEFT=1; }
+ip rule show 2>/dev/null | grep -q 'iif awg0' && { echo "  LEFTOVER: ip rule iif awg0"; LEFT=1; }
+ip route show table 200 2>/dev/null | grep -q . && { echo "  LEFTOVER: routes в table 200"; LEFT=1; }
+pgrep -f '/usr/bin/mihomo' >/dev/null && { echo "  LEFTOVER: mihomo process"; LEFT=1; }
+grep -q '# BEGIN MIHOMO_SYSCTL' /etc/sysctl.conf 2>/dev/null && { echo "  LEFTOVER: MIHOMO_SYSCTL block"; LEFT=1; }
+
+if [ "$LEFT" = "0" ]; then
+    echo ""
+    echo "  ✅ Полная очистка — следов не осталось"
+else
+    echo ""
+    echo "  ⚠ Некоторые следы остались (см. LEFTOVER выше)."
+    echo "    Возможно, требуется reboot для полного сброса маршрутов."
+fi
 
 echo ""
-echo "=========================================================="
-echo "  Rollback complete."
-echo "=========================================================="
+echo "============================================================"
+echo "  CLEANUP COMPLETE"
+echo "============================================================"
+echo "  Stock GL.iNet WireGuard (wgserver) — не тронут"
+echo "  LAN (192.168.x.x) — не тронута"
+echo "  awg0, utun, rule 50, table 200 — удалены"
+echo "  UCI network/wireguard/firewall — очищены"
+echo "  /etc/mihomo, /etc/amnezia, /usr/bin/mihomo — удалены"
+echo "  sysupgrade.conf — записи удалены"
+if [ "$PURGE_PKGS" = "1" ]; then
+    echo "  AmneziaWG packages — удалены"
+fi
+if [ "$PURGE_INSTALLER" = "1" ]; then
+    echo "  Installer scripts — удалены"
+fi
 echo ""
-echo "Stock GL.iNet VPN Dashboard + wgserver still work as before."
-echo "Backup of pre-uninstall state: /tmp/awg_uninstall_backup/"
-echo ""
-echo "If you need to restore the WG server (--full was used):"
-echo "  GL.iNet Admin Panel → VPN → WireGuard Server → start it again"
+echo "  ⚠ На телефоне конфиг AmneziaWG больше не подключится —"
+echo "    удалите туннель из приложения вручную."
+echo "============================================================"
