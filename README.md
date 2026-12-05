@@ -80,59 +80,6 @@ vi /etc/amnezia/phone-wan.conf
 ```text
 http://192.168.0.1:9090/ui/?hostname=192.168.0.1&port=9090
 ```
-
-### Перевыпуск ключей для `phone`
-
-```sh
-AWG_IFACE="awg2sub"
-NEW_PRIV=$(awg genkey)
-NEW_PUB=$(printf '%s\n' "$NEW_PRIV" | awg pubkey)
-
-uci set "network.${AWG_IFACE}_client.public_key=$NEW_PUB"
-uci commit network
-ifup "$AWG_IFACE"
-sleep 2
-
-uci set wireguard.peer_9901.private_key="$NEW_PRIV"
-uci commit wireguard
-
-PORT=$(awg show "$AWG_IFACE" | awk '/listening port:/{print $3}')
-SRV_PUB=$(awg show "$AWG_IFACE" | awk '/public key:/{print $3}')
-LAN=$(uci get network.lan.ipaddr)
-WAN_IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
-WAN_IP=$(ip -4 addr show "$WAN_IFACE" | awk '/inet /{print $2; exit}' | cut -d/ -f1)
-get_p() { awg show "$AWG_IFACE" | grep -E "^[[:space:]]+$1:" | awk '{print $2}'; }
-
-cat > /etc/amnezia/phone.conf << EOF
-[Interface]
-Address = 10.66.0.2/32
-PrivateKey = $NEW_PRIV
-DNS = 1.1.1.1
-MTU = 1340
-Jc = $(get_p jc)
-Jmin = $(get_p jmin)
-Jmax = $(get_p jmax)
-S1 = $(get_p s1)
-S2 = $(get_p s2)
-H1 = $(get_p h1)
-H2 = $(get_p h2)
-H3 = $(get_p h3)
-H4 = $(get_p h4)
-
-[Peer]
-AllowedIPs = 0.0.0.0/0
-Endpoint = ${LAN}:${PORT}
-PersistentKeepalive = 25
-PublicKey = $SRV_PUB
-EOF
-chmod 600 /etc/amnezia/phone.conf
-
-sed "s|^Endpoint = .*|Endpoint = ${WAN_IP}:${PORT}|" /etc/amnezia/phone.conf > /etc/amnezia/phone-wan.conf
-chmod 600 /etc/amnezia/phone-wan.conf
-```
-
-Импортируйте обновлённый `phone.conf` на телефон — старый ключ перестанет работать.
-
 ---
 
 ## Удаление
