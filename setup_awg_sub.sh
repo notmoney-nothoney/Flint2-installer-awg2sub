@@ -1,6 +1,6 @@
 #!/bin/sh
 # =============================================================================
-# setup_awg_sub.sh v9.22
+# setup_awg_sub.sh
 # AmneziaWG 2.0 on main iface ('awg2sub' -> phone / phone-wan) +
 # simplified AWG on isolated ns/veth ('a2s_ns' -> router) + native Mihomo,
 # GL-MT6000 (OpenWrt 21.02)
@@ -158,6 +158,10 @@ apply_phone_routing_and_dns() {
     if ip link show "$MIHOMO_TUN_IF" >/dev/null 2>&1; then
         ip link set up dev "$MIHOMO_TUN_IF" 2>/dev/null || true
         ip route replace default dev "$MIHOMO_TUN_IF" table "$PHONE_RT_TABLE" 2>/dev/null || true
+        ip route replace default dev "$MIHOMO_TUN_IF" table "$NS_RT_TABLE" 2>/dev/null || true
+    fi
+    if ip netns list 2>/dev/null | grep -q "^${NS_NAME}\b"; then
+        ip netns exec "$NS_NAME" sh -c "printf 'nameserver %s\nsearch lan\n' \"$VETH_H_IP\" > /etc/resolv.conf" 2>/dev/null || true
     fi
     for p in udp tcp; do
         iptables -w -t nat -C PREROUTING -i "$AWG_IFACE" -p "$p" --dport 53 -j DNAT --to-destination "127.0.0.1:${MIHOMO_DNS_PORT}" 2>/dev/null || \
@@ -519,11 +523,11 @@ dns:
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   default-nameserver:
-    - 1.1.1.1
-    - 8.8.8.8
+- 1.1.1.1
+- 8.8.8.8
   nameserver:
-    - https://1.1.1.1/dns-query#PROXY
-    - https://8.8.8.8/dns-query#PROXY
+- https://1.1.1.1/dns-query#PROXY
+- https://8.8.8.8/dns-query#PROXY
 
 proxy-providers:
   sub:
@@ -533,24 +537,24 @@ proxy-providers:
     path: ./sub.yaml
     header:
       User-Agent:
-        - "clash.meta"
+- "clash.meta"
     health-check:
       enable: true
       url: http://www.gstatic.com/generate_204
       interval: 300
 
 proxy-groups:
-  - name: PROXY
+- name: PROXY
     type: url-test
     url: http://www.gstatic.com/generate_204
     interval: 60
     lazy: false
     tolerance: 100
     use:
-      - sub
+- sub
 
 rules:
-  - MATCH,PROXY
+- MATCH,PROXY
 YAML
 
 echo "[7/12] Mihomo binary + init.d + hotplug..."
@@ -602,6 +606,10 @@ case "\$ACTION" in
         if ip link show "$MIHOMO_TUN_IF" >/dev/null 2>&1; then
             ip link set up dev "$MIHOMO_TUN_IF" 2>/dev/null || true
             ip route replace default dev "$MIHOMO_TUN_IF" table $PHONE_RT_TABLE 2>/dev/null || true
+            ip route replace default dev "$MIHOMO_TUN_IF" table $NS_RT_TABLE 2>/dev/null || true
+        fi
+        if ip netns list 2>/dev/null | grep -q "^${NS_NAME}\b"; then
+            ip netns exec "$NS_NAME" sh -c 'printf "nameserver %s\nsearch lan\n" "$VETH_H_IP" > /etc/resolv.conf' 2>/dev/null || true
         fi
         for p in udp tcp; do
             iptables -w -t nat -C PREROUTING -i $AWG_IFACE -p \$p --dport 53 -j DNAT --to-destination "127.0.0.1:${MIHOMO_DNS_PORT}" 2>/dev/null || \
@@ -789,6 +797,7 @@ apply_ns_and_host() {
     ip netns exec "$NS_NAME" ip addr add "${VETH_N_IP}/30" dev "$VETH_NS" 2>/dev/null || true
     ip netns exec "$NS_NAME" ip link set dev "$VETH_NS" up
     ip netns exec "$NS_NAME" ip link set dev lo up
+    ip netns exec "$NS_NAME" sh -c "printf 'nameserver %s\nsearch lan\n' \"$VETH_H_IP\" > /etc/resolv.conf" 2>/dev/null || true
     ip netns exec "$NS_NAME" sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
     ip netns exec "$NS_NAME" sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
 
