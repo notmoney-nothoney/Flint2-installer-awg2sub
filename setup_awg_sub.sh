@@ -1,19 +1,23 @@
 #!/bin/sh
 # =============================================================================
-# setup_native_awg.sh v9.7
-# AmneziaWG (netifd proto) + native Mihomo, GL-MT6000 (OpenWrt 21.02)
+# setup_native_awg.sh v9.8
+# AmneziaWG (netifd proto) + isolated ns_awg/veth for router profile +
+# native Mihomo, GL-MT6000 (OpenWrt 21.02)
 #
-# Особенности v9.7:
-#   - Два симметричных клиентских профиля: 'phone' ($AWG_CLI_CIDR) и 'router'
-#     ($AWG_RTR_CIDR) с раздельными ключами — в конфигах, UI и пирах awg0.
+# Особенности v9.8:
+#   - 'phone' ($AWG_CLI_CIDR, 10.66.0.2/32) работает через основной awg0
+#     (порт $WGS_PORT, table 200 -> utun -> Mihomo).
+#   - 'router' ($AWG_RTR_CIDR, 10.66.1.3/32, peer_9902 в UI и router.conf)
+#     работает через изолированный namespace ns_awg + veth (veth_awg_h <->
+#     veth_awg_n) + awg_ns (порт $AWG_NS_PORT) -> table 201 -> utun -> Mihomo,
+#     избегая конфликтов table local и fwmark-таблиц GL.iNet на одном роутере.
+#   - Отдельный сервис /etc/init.d/awg-ns поднимает ns_awg, veth и правила
+#     таблицы 201 / iptables / маршруты endpoint при загрузке и перезапуске.
 #   - Добавлен net.ipv4.conf.*.route_localnet=1 и net.ipv4.conf.all.route_localnet=1
-#     для корректного DNAT DNS на 127.0.0.1:1053 (сохраняется в /etc/sysctl.conf).
+#     для DNAT DNS на 127.0.0.1:1053 (сохраняется в /etc/sysctl.conf).
 #   - Исправлен формат header[User-Agent] в config.yaml (список строк для Mihomo).
 #   - Чистая установка: не удаляет стоковые зоны и правила (в т.ч. docker).
 #   - Без проброса awg0 -> lan; весь трафик клиентов идёт в Mihomo (MATCH,PROXY).
-#   - В конфигах и UI задаётся MTU; AllowedIPs на сервере = IP клиента/32,
-#     на клиенте = 0.0.0.0/0 с адресом сервера в Endpoint.
-#   - Опциональный вывод QR-кода для phone.conf в консоль (в --auto везде "да").
 # =============================================================================
 
 SUB_URL="$1"
@@ -22,10 +26,22 @@ AUTO_MODE="$2"
 # --- Подсеть и параметры AWG -------------------------------------------------
 AWG_SRV_IP="${AWG_SRV_IP:-10.66.0.1}"
 AWG_CLI_IP="${AWG_CLI_IP:-10.66.0.2}"
-AWG_RTR_IP="${AWG_RTR_IP:-10.66.0.3}"
 AWG_SRV_CIDR="${AWG_SRV_CIDR:-${AWG_SRV_IP}/32}"
 AWG_CLI_CIDR="${AWG_CLI_CIDR:-${AWG_CLI_IP}/32}"
+
+# Изолированный контур ns_awg + veth для профиля 'router' (на том же роутере)
+NS_NAME="${NS_NAME:-ns_awg}"
+VETH_HOST="${VETH_HOST:-veth_awg_h}"
+VETH_NS="${VETH_NS:-veth_awg_n}"
+AWG_NS_IF="${AWG_NS_IF:-awg_ns}"
+AWG_NS_PORT="${AWG_NS_PORT:-51822}"
+VETH_H_IP="${VETH_H_IP:-10.66.10.1}"
+VETH_N_IP="${VETH_N_IP:-10.66.10.2}"
+NS_SRV_IP="${NS_SRV_IP:-10.66.1.1}"
+AWG_RTR_IP="${AWG_RTR_IP:-10.66.1.3}"
+NS_SRV_CIDR="${NS_SRV_CIDR:-${NS_SRV_IP}/32}"
 AWG_RTR_CIDR="${AWG_RTR_CIDR:-${AWG_RTR_IP}/32}"
+
 AWG_MTU="${AWG_MTU:-1340}"
 AWG_DNS="${AWG_DNS:-1.1.1.1}"
 # -----------------------------------------------------------------------------
@@ -93,13 +109,16 @@ fetch_url() {
 }
 
 write_client_uci_and_conf() {
-    # $1=section_id $2=name $3=cidr $4=priv $5=pub $6=prefix_file
+    # $1=section_id $2=name $3=cidr $4=priv $5=srv_pub $6=endpoint_ip $7=endpoint_port $8=fprefix $9=wan_mode
     local sec_id="$1"
     local cname="$2"
     local ccidr="$3"
     local cpriv="$4"
-    local cpub="$5"
-    local fprefix="$6"
+    local spub="$5"
+    local ep_ip="$6"
+    local ep_port="$7"
+    local fprefix="$8"
+    local wan_mode="$9"
 
     uci -q delete "wireguard.$sec_id"
     uci set "wireguard.$sec_id='peers'"
@@ -107,8 +126,8 @@ write_client_uci_and_conf() {
     uci set "wireguard.$sec_id.name='$cname'"
     uci set "wireguard.$sec_id.address_v4=$ccidr"
     uci set "wireguard.$sec_id.private_key=$cpriv"
-    uci set "wireguard.$sec_id.public_key=$SRV_PUB"
-    uci set "wireguard.$sec_id.end_point=${LAN_IP}:${WGS_PORT}"
+    uci set "wireguard.$sec_id.public_key=$spub"
+    uci set "wireguard.$sec_id.end_point=${ep_ip}:${ep_port}"
     uci set "wireguard.$sec_id.allowed_ips=0.0.0.0/0"
     uci set "wireguard.$sec_id.dns=$AWG_DNS"
     uci set "wireguard.$sec_id.mtu=$AWG_MTU"
@@ -145,19 +164,20 @@ H4 = $AWG_H4
 
 [Peer]
 AllowedIPs = 0.0.0.0/0
-Endpoint = ${LAN_IP}:${WGS_PORT}
+Endpoint = ${ep_ip}:${ep_port}
 PersistentKeepalive = 25
-PublicKey = $SRV_PUB
+PublicKey = $spub
 CLIENT_CONF
     chmod 600 "$AWG_DIR/${fprefix}.conf"
 
-    sed "s|^Endpoint = .*|Endpoint = ${WAN_ENDPOINT_HOST}:${WGS_PORT}|" \
-        "$AWG_DIR/${fprefix}.conf" > "$AWG_DIR/${fprefix}-wan.conf"
-    chmod 600 "$AWG_DIR/${fprefix}-wan.conf"
-
-    if [ ! -s "$AWG_DIR/${fprefix}-wan.conf" ]; then
-        echo "  ERROR: не удалось создать $AWG_DIR/${fprefix}-wan.conf"
-        exit 1
+    if [ "$wan_mode" = "1" ]; then
+        sed "s|^Endpoint = .*|Endpoint = ${WAN_ENDPOINT_HOST}:${ep_port}|" \
+            "$AWG_DIR/${fprefix}.conf" > "$AWG_DIR/${fprefix}-wan.conf"
+        chmod 600 "$AWG_DIR/${fprefix}-wan.conf"
+        if [ ! -s "$AWG_DIR/${fprefix}-wan.conf" ]; then
+            echo "  ERROR: не удалось создать $AWG_DIR/${fprefix}-wan.conf"
+            exit 1
+        fi
     fi
 }
 
@@ -165,7 +185,7 @@ CLIENT_CONF
 echo "[1/12] Dependencies & AWG check..."
 # =============================================================================
 opkg update >/dev/null 2>&1
-opkg install curl ca-bundle coreutils-nohup kmod-tun jq >/dev/null 2>&1
+opkg install curl ca-bundle coreutils-nohup kmod-tun kmod-veth jq >/dev/null 2>&1
 
 AWG_MISSING=0
 opkg list-installed 2>/dev/null | grep -q '^kmod-amneziawg ' || AWG_MISSING=1
@@ -212,8 +232,10 @@ echo "  kmod:     $(opkg list-installed | awk '/^kmod-amneziawg / {print $3}')"
 echo "  tools:    $(opkg list-installed | awk '/^amneziawg-tools / {print $3}')"
 
 modprobe amneziawg 2>/dev/null || true
+modprobe veth 2>/dev/null || true
 sleep 1
-lsmod | grep -q amneziawg && echo "  module:   loaded" || echo "  module:   WARN not loaded"
+lsmod | grep -q amneziawg && echo "  module:   amneziawg loaded" || echo "  module:   WARN amneziawg not loaded"
+lsmod | grep -q veth && echo "  module:   veth loaded" || echo "  module:   WARN veth not loaded"
 
 if [ -f /etc/init.d/amneziawg ]; then
     /etc/init.d/amneziawg stop    2>/dev/null || true
@@ -227,9 +249,9 @@ WAN_IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
 [ -z "$WAN_IFACE" ] && WAN_IFACE=$(uci -q get network.wan.device || echo "pppoe-wan")
 echo "  LAN IP:   $LAN_IP"
 echo "  WAN iface:$WAN_IFACE"
-echo "  AWG srv:  $AWG_SRV_CIDR  (phone $AWG_CLI_CIDR, router $AWG_RTR_CIDR, MTU $AWG_MTU)"
+echo "  AWG srv:  $AWG_SRV_CIDR  (phone $AWG_CLI_CIDR, router ns $AWG_RTR_CIDR via $VETH_N_IP:$AWG_NS_PORT, MTU $AWG_MTU)"
 
-# --- Проверка и выбор порта -------------------------------------------------
+# --- Проверка и выбор порта для основного awg0 -------------------------------
 if port_busy "$WGS_PORT" && ip link show "$AWG_IFACE" >/dev/null 2>&1; then
     echo "  port $WGS_PORT/udp занят, но обнаружен $AWG_IFACE — пробую освободить..."
     ifdown "$AWG_IFACE" 2>/dev/null || true
@@ -274,7 +296,7 @@ if port_busy "$WGS_PORT"; then
         echo "  выбран порт ${WGS_PORT}/udp"
     fi
 fi
-echo "  port:     ${WGS_PORT}/udp free"
+echo "  port:     ${WGS_PORT}/udp free (awg0), ${AWG_NS_PORT}/udp (ns_awg)"
 
 # =============================================================================
 echo "[2/12] Preparing directories..."
@@ -282,13 +304,16 @@ echo "[2/12] Preparing directories..."
 mkdir -p "$MIHOMO_DIR" "$AWG_DIR" /etc/hotplug.d/iface
 
 # =============================================================================
-echo "[3/12] Generating keys & reference awg0.conf..."
+echo "[3/12] Generating keys & reference configs..."
 # =============================================================================
 SRV_PRIV=$(timeout 10 "$AWG_BIN" genkey)
 SRV_PUB=$(printf '%s\n' "$SRV_PRIV" | timeout 10 "$AWG_BIN" pubkey)
 
 CLI_PRIV=$(timeout 10 "$AWG_BIN" genkey)
 CLI_PUB=$(printf '%s\n' "$CLI_PRIV" | timeout 10 "$AWG_BIN" pubkey)
+
+NS_SRV_PRIV=$(timeout 10 "$AWG_BIN" genkey)
+NS_SRV_PUB=$(printf '%s\n' "$NS_SRV_PRIV" | timeout 10 "$AWG_BIN" pubkey)
 
 RTR_PRIV=$(timeout 10 "$AWG_BIN" genkey)
 RTR_PUB=$(printf '%s\n' "$RTR_PRIV" | timeout 10 "$AWG_BIN" pubkey)
@@ -313,14 +338,36 @@ H4 = $AWG_H4
 PublicKey = $CLI_PUB
 AllowedIPs = $AWG_CLI_CIDR
 PersistentKeepalive = 25
-
-[Peer]
-PublicKey = $RTR_PUB
-AllowedIPs = $AWG_RTR_CIDR
-PersistentKeepalive = 25
 EOF
 chmod 600 "$AWG_DIR/awg0.conf"
-echo "  reference: $AWG_DIR/awg0.conf (srv $AWG_SRV_CIDR, phone $AWG_CLI_CIDR, router $AWG_RTR_CIDR, port $WGS_PORT)"
+
+cat > "$AWG_DIR/ns_awg.env" << NSENV
+NS_NAME="$NS_NAME"
+VETH_HOST="$VETH_HOST"
+VETH_NS="$VETH_NS"
+AWG_NS_IF="$AWG_NS_IF"
+AWG_NS_PORT="$AWG_NS_PORT"
+VETH_H_IP="$VETH_H_IP"
+VETH_N_IP="$VETH_N_IP"
+NS_SRV_IP="$NS_SRV_IP"
+NS_SRV_CIDR="$NS_SRV_CIDR"
+AWG_RTR_IP="$AWG_RTR_IP"
+AWG_RTR_CIDR="$AWG_RTR_CIDR"
+AWG_MTU="$AWG_MTU"
+AWG_JC="$AWG_JC"
+AWG_JMIN="$AWG_JMIN"
+AWG_JMAX="$AWG_JMAX"
+AWG_S1="$AWG_S1"
+AWG_S2="$AWG_S2"
+AWG_H1="$AWG_H1"
+AWG_H2="$AWG_H2"
+AWG_H3="$AWG_H3"
+AWG_H4="$AWG_H4"
+NS_SRV_PRIV="$NS_SRV_PRIV"
+RTR_PUB="$RTR_PUB"
+NSENV
+chmod 600 "$AWG_DIR/ns_awg.env"
+echo "  reference: $AWG_DIR/awg0.conf & $AWG_DIR/ns_awg.env"
 
 # =============================================================================
 echo "[4/12] Bringing up awg0 via netifd (proto 'amneziawg')..."
@@ -355,12 +402,6 @@ uci set network.awg0_client.allowed_ips="$AWG_CLI_CIDR"
 uci set network.awg0_client.persistent_keepalive='25'
 uci set network.awg0_client.route_allowed_ips='1'
 
-uci set network.awg0_router='amneziawg_awg0'
-uci set network.awg0_router.public_key="$RTR_PUB"
-uci set network.awg0_router.allowed_ips="$AWG_RTR_CIDR"
-uci set network.awg0_router.persistent_keepalive='25'
-uci set network.awg0_router.route_allowed_ips='1'
-
 uci commit network
 ifup "$AWG_IFACE"
 sleep 3
@@ -370,17 +411,12 @@ if ! "$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | grep -qF "$AWG_CLI_IP"; then
     "$AWG_BIN" show "$AWG_IFACE"
     exit 1
 fi
-if ! "$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | grep -qF "$AWG_RTR_IP"; then
-    echo "  ERROR: peer router ($AWG_RTR_IP) not registered"
-    "$AWG_BIN" show "$AWG_IFACE"
-    exit 1
-fi
 ACTUAL_PORT=$("$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | awk '/listening port:/{print $3}')
 if [ -n "$ACTUAL_PORT" ] && [ "$ACTUAL_PORT" != "$WGS_PORT" ]; then
     echo "  WARN: awg0 слушает на $ACTUAL_PORT, ожидался $WGS_PORT"
     WGS_PORT="$ACTUAL_PORT"
 fi
-echo "  $AWG_IFACE: UP (peers $AWG_CLI_CIDR & $AWG_RTR_CIDR, port $WGS_PORT)"
+echo "  $AWG_IFACE: UP (peer AllowedIPs $AWG_CLI_CIDR, port $WGS_PORT)"
 pause_step "awg0 up"
 
 # =============================================================================
@@ -396,19 +432,19 @@ uci set wireguard.group_9901.group_name='AWG Clients'
 WAN_IP_TMP=$(ip -4 addr show "$WAN_IFACE" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)
 WAN_ENDPOINT_HOST="${WAN_IP_TMP:-<ВНЕШНИЙ_IP_ИЛИ_DDNS>}"
 
-write_client_uci_and_conf "peer_9901" "phone"  "$AWG_CLI_CIDR" "$CLI_PRIV" "$CLI_PUB" "phone"
-write_client_uci_and_conf "peer_9902" "router" "$AWG_RTR_CIDR" "$RTR_PRIV" "$RTR_PUB" "router"
+write_client_uci_and_conf "peer_9901" "phone"  "$AWG_CLI_CIDR" "$CLI_PRIV" "$SRV_PUB"    "${LAN_IP}"   "$WGS_PORT"    "phone"  "1"
+write_client_uci_and_conf "peer_9902" "router" "$AWG_RTR_CIDR" "$RTR_PRIV" "$NS_SRV_PUB" "${VETH_N_IP}" "$AWG_NS_PORT" "router" "0"
 uci commit wireguard
 
 echo "  UI profile 'phone'  -> Address $AWG_CLI_CIDR, Endpoint ${LAN_IP}:${WGS_PORT}, MTU $AWG_MTU, AllowedIPs 0.0.0.0/0"
-echo "  UI profile 'router' -> Address $AWG_RTR_CIDR, Endpoint ${LAN_IP}:${WGS_PORT}, MTU $AWG_MTU, AllowedIPs 0.0.0.0/0"
+echo "  UI profile 'router' -> Address $AWG_RTR_CIDR, Endpoint ${VETH_N_IP}:${AWG_NS_PORT} (ns_awg), MTU $AWG_MTU, AllowedIPs 0.0.0.0/0"
 echo "  phone.conf:     ${LAN_IP}:${WGS_PORT} (MTU=$AWG_MTU)"
-echo "  router.conf:    ${LAN_IP}:${WGS_PORT} (MTU=$AWG_MTU)"
+echo "  router.conf:    ${VETH_N_IP}:${AWG_NS_PORT} (MTU=$AWG_MTU)"
 case "$WAN_IP_TMP" in
     10.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|192.168.*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*)
-        echo "  WAN configs:    $WAN_IP_TMP:${WGS_PORT} (WARN: приватный/CGNAT — снаружи не пустит)" ;;
-    "") echo "  WAN configs:    <ВНЕШНИЙ_IP_ИЛИ_DDNS>:${WGS_PORT} (WARN: WAN IP не определён)" ;;
-    *)  echo "  WAN configs:    $WAN_IP_TMP:${WGS_PORT} (MTU=$AWG_MTU)" ;;
+        echo "  phone-wan.conf: $WAN_IP_TMP:${WGS_PORT} (WARN: приватный/CGNAT — снаружи не пустит)" ;;
+    "") echo "  phone-wan.conf: <ВНЕШНИЙ_IP_ИЛИ_DDNS>:${WGS_PORT} (WARN: WAN IP не определён)" ;;
+    *)  echo "  phone-wan.conf: $WAN_IP_TMP:${WGS_PORT} (MTU=$AWG_MTU)" ;;
 esac
 pause_step "UI + client configs ready"
 
@@ -528,11 +564,11 @@ chmod +x /etc/hotplug.d/iface/50-awg0-rule
 echo "  hotplug:  /etc/hotplug.d/iface/50-awg0-rule"
 
 # =============================================================================
-echo "[8/12] Routing & firewall (clean add, preserving stock & docker rules)..."
+echo "[8/12] Routing, firewall & ns_awg service (clean add, preserving stock & docker rules)..."
 # =============================================================================
 cp -f /etc/config/firewall /tmp/firewall.bak 2>/dev/null || true
 
-for s in awg_mihomo_utun awg_mihomo_rt_peer_main awg_mihomo_rt_peer_router awg_mihomo_rt_peer_200 awg_mihomo_rt_utun; do
+for s in awg_mihomo_utun awg_mihomo_rt_peer_main awg_mihomo_rt_peer_200 awg_mihomo_rt_utun; do
     uci -q delete "network.$s"
 done
 
@@ -544,10 +580,6 @@ uci set network.awg_mihomo_utun.auto='0'
 uci set network.awg_mihomo_rt_peer_main='route'
 uci set network.awg_mihomo_rt_peer_main.interface="$AWG_IFACE"
 uci set network.awg_mihomo_rt_peer_main.target="$AWG_CLI_CIDR"
-
-uci set network.awg_mihomo_rt_peer_router='route'
-uci set network.awg_mihomo_rt_peer_router.interface="$AWG_IFACE"
-uci set network.awg_mihomo_rt_peer_router.target="$AWG_RTR_CIDR"
 
 uci set network.awg_mihomo_rt_peer_200='route'
 uci set network.awg_mihomo_rt_peer_200.interface="$AWG_IFACE"
@@ -620,10 +652,132 @@ uci set firewall.awg_mihomo_allow_wan.target='ACCEPT'
 uci set firewall.awg_mihomo_allow_wan.enabled='1'
 
 uci commit firewall
+
+# Сервис /etc/init.d/awg-ns для изолированного ns_awg + veth + table 201 -> utun
+cat > /etc/init.d/awg-ns << 'AWGNS'
+#!/bin/sh /etc/rc.common
+START=98
+STOP=10
+
+ENV_FILE="/etc/amnezia/ns_awg.env"
+AWG_BIN="/usr/bin/awg"
+
+apply_ns_and_host() {
+    [ -f "$ENV_FILE" ] || return 0
+    . "$ENV_FILE"
+    modprobe veth 2>/dev/null || true
+    modprobe amneziawg 2>/dev/null || true
+
+    ip netns del "$NS_NAME" 2>/dev/null || true
+    ip link del dev "$VETH_HOST" 2>/dev/null || true
+
+    ip netns add "$NS_NAME"
+    ip link add "$VETH_HOST" type veth peer name "$VETH_NS"
+    ip link set "$VETH_NS" netns "$NS_NAME"
+
+    ip addr add "${VETH_H_IP}/30" dev "$VETH_HOST" 2>/dev/null || true
+    ip link set dev "$VETH_HOST" up
+
+    ip netns exec "$NS_NAME" ip addr add "${VETH_N_IP}/30" dev "$VETH_NS" 2>/dev/null || true
+    ip netns exec "$NS_NAME" ip link set dev "$VETH_NS" up
+    ip netns exec "$NS_NAME" ip link set dev lo up
+    ip netns exec "$NS_NAME" sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+    ip netns exec "$NS_NAME" sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
+
+    printf '%s\n' "$NS_SRV_PRIV" > /tmp/ns_srv.key
+    chmod 600 /tmp/ns_srv.key
+
+    ip netns exec "$NS_NAME" ip link add dev "$AWG_NS_IF" type amneziawg
+    ip netns exec "$NS_NAME" "$AWG_BIN" set "$AWG_NS_IF" \
+        private-key /tmp/ns_srv.key \
+        listen-port "$AWG_NS_PORT" \
+        jc "$AWG_JC" jmin "$AWG_JMIN" jmax "$AWG_JMAX" \
+        s1 "$AWG_S1" s2 "$AWG_S2" \
+        h1 "$AWG_H1" h2 "$AWG_H2" h3 "$AWG_H3" h4 "$AWG_H4" \
+        peer "$RTR_PUB" allowed-ips "$AWG_RTR_CIDR" persistent-keepalive 25
+
+    rm -f /tmp/ns_srv.key
+
+    ip netns exec "$NS_NAME" ip addr add "$NS_SRV_CIDR" dev "$AWG_NS_IF" 2>/dev/null || true
+    ip netns exec "$NS_NAME" ip link set dev "$AWG_NS_IF" mtu "$AWG_MTU" up
+    ip netns exec "$NS_NAME" ip route add "$AWG_RTR_CIDR" dev "$AWG_NS_IF" 2>/dev/null || true
+    ip netns exec "$NS_NAME" ip route add default via "$VETH_H_IP" dev "$VETH_NS" 2>/dev/null || true
+
+    ip netns exec "$NS_NAME" iptables -t nat -C POSTROUTING -o "$VETH_NS" -j MASQUERADE 2>/dev/null || \
+        ip netns exec "$NS_NAME" iptables -t nat -A POSTROUTING -o "$VETH_NS" -j MASQUERADE
+    ip netns exec "$NS_NAME" iptables -C FORWARD -i "$AWG_NS_IF" -o "$VETH_NS" -j ACCEPT 2>/dev/null || \
+        ip netns exec "$NS_NAME" iptables -A FORWARD -i "$AWG_NS_IF" -o "$VETH_NS" -j ACCEPT
+    ip netns exec "$NS_NAME" iptables -C FORWARD -i "$VETH_NS" -o "$AWG_NS_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+        ip netns exec "$NS_NAME" iptables -A FORWARD -i "$VETH_NS" -o "$AWG_NS_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+    sysctl -w net.ipv4.conf.${VETH_HOST}.route_localnet=1 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.${VETH_HOST}.accept_local=1 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.${VETH_HOST}.rp_filter=0 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.utun.accept_local=1 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.utun.rp_filter=0 >/dev/null 2>&1 || true
+
+    for proto in udp tcp; do
+        iptables -t nat -C PREROUTING -i "$VETH_HOST" -p "$proto" --dport 53 -j DNAT --to-destination 127.0.0.1:1053 2>/dev/null || \
+            iptables -t nat -I PREROUTING 1 -i "$VETH_HOST" -p "$proto" --dport 53 -j DNAT --to-destination 127.0.0.1:1053
+    done
+
+    iptables -t nat -C POSTROUTING -s 10.66.10.0/30 -j MASQUERADE 2>/dev/null || \
+        iptables -t nat -A POSTROUTING -s 10.66.10.0/30 -j MASQUERADE
+    iptables -C FORWARD -i "$VETH_HOST" -j ACCEPT 2>/dev/null || \
+        iptables -I FORWARD 1 -i "$VETH_HOST" -j ACCEPT
+    iptables -C FORWARD -o "$VETH_HOST" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+        iptables -I FORWARD 1 -o "$VETH_HOST" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+    ip route replace default dev utun table 201 2>/dev/null || true
+    ip route replace 10.66.10.0/30 dev "$VETH_HOST" table 201 2>/dev/null || true
+    ip route replace "${VETH_N_IP}/32" dev "$VETH_HOST" 2>/dev/null || true
+    ip route replace "${VETH_N_IP}/32" dev "$VETH_HOST" table 1003 2>/dev/null || true
+
+    ip rule del iif "$VETH_HOST" to "${VETH_H_IP}/32" lookup main priority 54 2>/dev/null || true
+    ip rule del iif "$VETH_HOST" lookup 201 priority 55 2>/dev/null || true
+    ip rule add iif "$VETH_HOST" to "${VETH_H_IP}/32" lookup main priority 54 2>/dev/null || true
+    ip rule add iif "$VETH_HOST" lookup 201 priority 55 2>/dev/null || true
+}
+
+cleanup_ns_and_host() {
+    [ -f "$ENV_FILE" ] || return 0
+    . "$ENV_FILE"
+    ip rule del iif "$VETH_HOST" to "${VETH_H_IP}/32" lookup main priority 54 2>/dev/null || true
+    ip rule del iif "$VETH_HOST" lookup 201 priority 55 2>/dev/null || true
+    ip route flush table 201 2>/dev/null || true
+    ip route del "${VETH_N_IP}/32" dev "$VETH_HOST" table 1003 2>/dev/null || true
+    ip route del "${VETH_N_IP}/32" dev "$VETH_HOST" 2>/dev/null || true
+    for proto in udp tcp; do
+        iptables -t nat -D PREROUTING -i "$VETH_HOST" -p "$proto" --dport 53 -j DNAT --to-destination 127.0.0.1:1053 2>/dev/null || true
+    done
+    iptables -t nat -D POSTROUTING -s 10.66.10.0/30 -j MASQUERADE 2>/dev/null || true
+    iptables -D FORWARD -i "$VETH_HOST" -j ACCEPT 2>/dev/null || true
+    iptables -D FORWARD -o "$VETH_HOST" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+    ip netns del "$NS_NAME" 2>/dev/null || true
+    ip link del dev "$VETH_HOST" 2>/dev/null || true
+}
+
+start() {
+    apply_ns_and_host
+}
+
+stop() {
+    cleanup_ns_and_host
+}
+
+restart() {
+    stop
+    sleep 1
+    start
+}
+AWGNS
+chmod +x /etc/init.d/awg-ns
+/etc/init.d/awg-ns enable
 echo "  firewall backup: /tmp/firewall.bak (stock zones/rules preserved)"
+echo "  service:        /etc/init.d/awg-ns enabled"
 
 # =============================================================================
-echo "[9/12] sysctl & reload..."
+echo "[9/12] sysctl, reload & start ns_awg..."
 # =============================================================================
 for i in awg0 utun; do
     sysctl -w net.ipv4.conf.$i.accept_local=1   >/dev/null 2>&1 || true
@@ -657,6 +811,9 @@ ip rule add iif awg0 lookup 200 priority 50 2>/dev/null || true
 ifup awg_mihomo_utun 2>/dev/null || true
 sleep 2
 
+/etc/init.d/awg-ns start
+sleep 2
+
 # =============================================================================
 echo "[10/12] WebUI..."
 # =============================================================================
@@ -667,6 +824,7 @@ if fetch_url "$UI_URL" /tmp/ui.tgz || \
     tar -xzf /tmp/ui.tgz -C "$MIHOMO_DIR/ui" && rm -f /tmp/ui.tgz
     /etc/init.d/mihomo restart
     sleep 3
+    /etc/init.d/awg-ns start
     echo "  WebUI: http://${LAN_IP}:9090/ui/?hostname=${LAN_IP}&port=9090"
 else
     rm -f /tmp/ui.tgz; echo "  WebUI: FAILED to download"
@@ -677,7 +835,7 @@ echo "[11/12] Persistence & optional console QR..."
 # =============================================================================
 touch /etc/sysupgrade.conf
 sed -i '\#^/etc/init.d/amneziawg$#d' /etc/sysupgrade.conf
-for item in /etc/mihomo /etc/amnezia /etc/sysctl.conf /etc/init.d/mihomo /etc/hotplug.d/iface/50-awg0-rule; do
+for item in /etc/mihomo /etc/amnezia /etc/sysctl.conf /etc/init.d/mihomo /etc/init.d/awg-ns /etc/hotplug.d/iface/50-awg0-rule; do
     grep -qxF "$item" /etc/sysupgrade.conf 2>/dev/null || echo "$item" >> /etc/sysupgrade.conf
 done
 echo "  sysupgrade.conf updated"
@@ -705,38 +863,38 @@ WAN_RULE_PORT=$(uci -q get firewall.awg_mihomo_allow_wan.dest_port || echo "$WGS
 
 echo ""
 echo "=== Self-check ==="
-echo "  AWG subnet:     srv=$AWG_SRV_CIDR  phone=$AWG_CLI_CIDR  router=$AWG_RTR_CIDR  mtu=$AWG_MTU"
-echo "  AllowedIPs:     srv peers=$AWG_CLI_CIDR & $AWG_RTR_CIDR  cli=0.0.0.0/0 (Endpoint in conf/UI)"
+echo "  phone (awg0):   srv=$AWG_SRV_CIDR  cli=$AWG_CLI_CIDR  port=${WGS_PORT}/udp  mtu=$AWG_MTU"
+echo "  router (ns):    ns=$NS_NAME  srv=$NS_SRV_CIDR  rtr=$AWG_RTR_CIDR  ep=${VETH_N_IP}:${AWG_NS_PORT}"
 echo "  kmod amneziawg: $(lsmod | grep -q amneziawg && echo LOADED || echo NOT)"
+echo "  kmod veth:      $(lsmod | grep -q veth && echo LOADED || echo NOT)"
 echo "  $AWG_IFACE:      $(ip link show "$AWG_IFACE" 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
-echo "  listen port:    $("$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | awk '/listening port:/{print $3}') (запрошен $WGS_PORT)"
-echo "  peer:           $("$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | grep -c '^peer:') peer(s)"
-echo "  handshake:      $("$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | grep -c 'latest handshake')"
+echo "  $VETH_HOST:     $(ip link show "$VETH_HOST" 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
+echo "  $AWG_NS_IF:     $(ip netns exec "$NS_NAME" ip link show "$AWG_NS_IF" 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
 echo "  mihomo:         $(pgrep -f '/usr/bin/mihomo' >/dev/null && echo RUNNING || echo DOWN)"
 echo "  utun:           $(ip link show utun 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
 echo "  rule 50:        $(ip rule show | grep '50:' | head -1)"
+echo "  rule 55:        $(ip rule show | grep '55:' | head -1)"
 echo "  Allow-AWG-WAN:  $(uci -q get firewall.awg_mihomo_allow_wan.enabled || echo 0), dest_port=$WAN_RULE_PORT"
 echo ""
-echo "  --- table 200 ---"
+echo "  --- table 200 (phone -> utun) ---"
 ip route show table 200 | sed 's/^/    /'
+echo ""
+echo "  --- table 201 (router ns -> utun) ---"
+ip route show table 201 | sed 's/^/    /'
 echo ""
 PROXY_IP=$(timeout 15 curl -x http://127.0.0.1:7890 -4 -s https://api.ipify.org 2>/dev/null || echo "TIMEOUT")
 echo "  proxy IP:       $PROXY_IP"
 
 echo ""
 echo "============================================================"
-echo "  SETUP COMPLETE (v9.7)"
+echo "  SETUP COMPLETE (v9.8)"
 echo "============================================================"
 echo "  WebUI:          http://${LAN_IP}:9090/ui/?hostname=${LAN_IP}&port=9090"
 echo "  Proxy test:     curl -x http://127.0.0.1:7890 https://api.ipify.org"
-echo "  AWG subnet:     srv $AWG_SRV_CIDR, phone $AWG_CLI_CIDR, router $AWG_RTR_CIDR, MTU $AWG_MTU"
-echo "  AWG port:       ${WGS_PORT}/udp"
 echo "  Phone (LAN):    $AWG_DIR/phone.conf      -> ${LAN_IP}:${WGS_PORT}"
 echo "  Phone (WAN):    $AWG_DIR/phone-wan.conf  -> ${WAN_ENDPOINT_HOST}:${WGS_PORT}"
-echo "  Router (LAN):   $AWG_DIR/router.conf     -> ${LAN_IP}:${WGS_PORT}"
-echo "  Router (WAN):   $AWG_DIR/router-wan.conf -> ${WAN_ENDPOINT_HOST}:${WGS_PORT}"
+echo "  Router (ns):    $AWG_DIR/router.conf     -> ${VETH_N_IP}:${AWG_NS_PORT} (UI: router)"
 echo "  Mihomo mode:    all traffic -> PROXY (MATCH,PROXY)"
 echo "  Services:       /etc/init.d/mihomo {start|stop|restart}"
-echo "                  $AWG_BIN show $AWG_IFACE"
-echo "  UI profiles:    VPN -> WireGuard Client -> phone & router"
+echo "                  /etc/init.d/awg-ns {start|stop|restart}"
 echo "============================================================"
