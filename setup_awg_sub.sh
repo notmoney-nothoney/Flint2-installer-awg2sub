@@ -1,16 +1,18 @@
 #!/bin/sh
 # =============================================================================
-# setup_native_awg.sh v9.6
+# setup_native_awg.sh v9.7
 # AmneziaWG (netifd proto) + native Mihomo, GL-MT6000 (OpenWrt 21.02)
 #
-# Особенности v9.6:
+# Особенности v9.7:
+#   - Два симметричных клиентских профиля: 'phone' ($AWG_CLI_CIDR) и 'router'
+#     ($AWG_RTR_CIDR) с раздельными ключами — в конфигах, UI и пирах awg0.
 #   - Добавлен net.ipv4.conf.*.route_localnet=1 и net.ipv4.conf.all.route_localnet=1
 #     для корректного DNAT DNS на 127.0.0.1:1053 (сохраняется в /etc/sysctl.conf).
 #   - Исправлен формат header[User-Agent] в config.yaml (список строк для Mihomo).
 #   - Чистая установка: не удаляет стоковые зоны и правила (в т.ч. docker).
 #   - Без проброса awg0 -> lan; весь трафик клиентов идёт в Mihomo (MATCH,PROXY).
-#   - В phone.conf / phone-wan.conf / UI-профиле задаётся MTU; AllowedIPs на
-#     сервере = $AWG_CLI_CIDR, на клиенте = 0.0.0.0/0 с адресом в Endpoint.
+#   - В конфигах и UI задаётся MTU; AllowedIPs на сервере = IP клиента/32,
+#     на клиенте = 0.0.0.0/0 с адресом сервера в Endpoint.
 #   - Опциональный вывод QR-кода для phone.conf в консоль (в --auto везде "да").
 # =============================================================================
 
@@ -20,8 +22,10 @@ AUTO_MODE="$2"
 # --- Подсеть и параметры AWG -------------------------------------------------
 AWG_SRV_IP="${AWG_SRV_IP:-10.66.0.1}"
 AWG_CLI_IP="${AWG_CLI_IP:-10.66.0.2}"
+AWG_RTR_IP="${AWG_RTR_IP:-10.66.0.3}"
 AWG_SRV_CIDR="${AWG_SRV_CIDR:-${AWG_SRV_IP}/32}"
 AWG_CLI_CIDR="${AWG_CLI_CIDR:-${AWG_CLI_IP}/32}"
+AWG_RTR_CIDR="${AWG_RTR_CIDR:-${AWG_RTR_IP}/32}"
 AWG_MTU="${AWG_MTU:-1340}"
 AWG_DNS="${AWG_DNS:-1.1.1.1}"
 # -----------------------------------------------------------------------------
@@ -86,6 +90,75 @@ fetch_url() {
         wget -qO "$out" "$url" && return 0
     fi
     return 1
+}
+
+write_client_uci_and_conf() {
+    # $1=section_id $2=name $3=cidr $4=priv $5=pub $6=prefix_file
+    local sec_id="$1"
+    local cname="$2"
+    local ccidr="$3"
+    local cpriv="$4"
+    local cpub="$5"
+    local fprefix="$6"
+
+    uci -q delete "wireguard.$sec_id"
+    uci set "wireguard.$sec_id='peers'"
+    uci set "wireguard.$sec_id.group_id='9901'"
+    uci set "wireguard.$sec_id.name='$cname'"
+    uci set "wireguard.$sec_id.address_v4=$ccidr"
+    uci set "wireguard.$sec_id.private_key=$cpriv"
+    uci set "wireguard.$sec_id.public_key=$SRV_PUB"
+    uci set "wireguard.$sec_id.end_point=${LAN_IP}:${WGS_PORT}"
+    uci set "wireguard.$sec_id.allowed_ips=0.0.0.0/0"
+    uci set "wireguard.$sec_id.dns=$AWG_DNS"
+    uci set "wireguard.$sec_id.mtu=$AWG_MTU"
+    uci set "wireguard.$sec_id.persistent_keepalive=25"
+    uci set "wireguard.$sec_id.presharedkey_enable=0"
+    uci set "wireguard.$sec_id.local_access=0"
+    uci set "wireguard.$sec_id.masq=1"
+    uci set "wireguard.$sec_id.type=1"
+    uci set "wireguard.$sec_id.jc=$AWG_JC"
+    uci set "wireguard.$sec_id.jmin=$AWG_JMIN"
+    uci set "wireguard.$sec_id.jmax=$AWG_JMAX"
+    uci set "wireguard.$sec_id.s1=$AWG_S1"
+    uci set "wireguard.$sec_id.s2=$AWG_S2"
+    uci set "wireguard.$sec_id.h1=$AWG_H1"
+    uci set "wireguard.$sec_id.h2=$AWG_H2"
+    uci set "wireguard.$sec_id.h3=$AWG_H3"
+    uci set "wireguard.$sec_id.h4=$AWG_H4"
+
+    cat > "$AWG_DIR/${fprefix}.conf" << CLIENT_CONF
+[Interface]
+Address = $ccidr
+PrivateKey = $cpriv
+DNS = $AWG_DNS
+MTU = $AWG_MTU
+Jc = $AWG_JC
+Jmin = $AWG_JMIN
+Jmax = $AWG_JMAX
+S1 = $AWG_S1
+S2 = $AWG_S2
+H1 = $AWG_H1
+H2 = $AWG_H2
+H3 = $AWG_H3
+H4 = $AWG_H4
+
+[Peer]
+AllowedIPs = 0.0.0.0/0
+Endpoint = ${LAN_IP}:${WGS_PORT}
+PersistentKeepalive = 25
+PublicKey = $SRV_PUB
+CLIENT_CONF
+    chmod 600 "$AWG_DIR/${fprefix}.conf"
+
+    sed "s|^Endpoint = .*|Endpoint = ${WAN_ENDPOINT_HOST}:${WGS_PORT}|" \
+        "$AWG_DIR/${fprefix}.conf" > "$AWG_DIR/${fprefix}-wan.conf"
+    chmod 600 "$AWG_DIR/${fprefix}-wan.conf"
+
+    if [ ! -s "$AWG_DIR/${fprefix}-wan.conf" ]; then
+        echo "  ERROR: не удалось создать $AWG_DIR/${fprefix}-wan.conf"
+        exit 1
+    fi
 }
 
 # =============================================================================
@@ -154,7 +227,7 @@ WAN_IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
 [ -z "$WAN_IFACE" ] && WAN_IFACE=$(uci -q get network.wan.device || echo "pppoe-wan")
 echo "  LAN IP:   $LAN_IP"
 echo "  WAN iface:$WAN_IFACE"
-echo "  AWG srv:  $AWG_SRV_CIDR  (клиент $AWG_CLI_CIDR, MTU $AWG_MTU)"
+echo "  AWG srv:  $AWG_SRV_CIDR  (phone $AWG_CLI_CIDR, router $AWG_RTR_CIDR, MTU $AWG_MTU)"
 
 # --- Проверка и выбор порта -------------------------------------------------
 if port_busy "$WGS_PORT" && ip link show "$AWG_IFACE" >/dev/null 2>&1; then
@@ -213,8 +286,12 @@ echo "[3/12] Generating keys & reference awg0.conf..."
 # =============================================================================
 SRV_PRIV=$(timeout 10 "$AWG_BIN" genkey)
 SRV_PUB=$(printf '%s\n' "$SRV_PRIV" | timeout 10 "$AWG_BIN" pubkey)
+
 CLI_PRIV=$(timeout 10 "$AWG_BIN" genkey)
 CLI_PUB=$(printf '%s\n' "$CLI_PRIV" | timeout 10 "$AWG_BIN" pubkey)
+
+RTR_PRIV=$(timeout 10 "$AWG_BIN" genkey)
+RTR_PUB=$(printf '%s\n' "$RTR_PRIV" | timeout 10 "$AWG_BIN" pubkey)
 
 cat > "$AWG_DIR/awg0.conf" << EOF
 [Interface]
@@ -236,9 +313,14 @@ H4 = $AWG_H4
 PublicKey = $CLI_PUB
 AllowedIPs = $AWG_CLI_CIDR
 PersistentKeepalive = 25
+
+[Peer]
+PublicKey = $RTR_PUB
+AllowedIPs = $AWG_RTR_CIDR
+PersistentKeepalive = 25
 EOF
 chmod 600 "$AWG_DIR/awg0.conf"
-echo "  reference: $AWG_DIR/awg0.conf (srv $AWG_SRV_CIDR, cli AllowedIPs $AWG_CLI_CIDR, port $WGS_PORT)"
+echo "  reference: $AWG_DIR/awg0.conf (srv $AWG_SRV_CIDR, phone $AWG_CLI_CIDR, router $AWG_RTR_CIDR, port $WGS_PORT)"
 
 # =============================================================================
 echo "[4/12] Bringing up awg0 via netifd (proto 'amneziawg')..."
@@ -249,6 +331,7 @@ sleep 1
 
 uci -q delete network.awg0
 uci -q delete network.awg0_client
+uci -q delete network.awg0_router
 
 uci set network.awg0='interface'
 uci set network.awg0.proto='amneziawg'
@@ -266,19 +349,29 @@ uci set network.awg0.awg_h2="$AWG_H2"
 uci set network.awg0.awg_h3="$AWG_H3"
 uci set network.awg0.awg_h4="$AWG_H4"
 
-# На сервере AllowedIPs = $AWG_CLI_CIDR (фильтрация адреса клиента и маршрутизация к нему)
 uci set network.awg0_client='amneziawg_awg0'
 uci set network.awg0_client.public_key="$CLI_PUB"
 uci set network.awg0_client.allowed_ips="$AWG_CLI_CIDR"
 uci set network.awg0_client.persistent_keepalive='25'
 uci set network.awg0_client.route_allowed_ips='1'
 
+uci set network.awg0_router='amneziawg_awg0'
+uci set network.awg0_router.public_key="$RTR_PUB"
+uci set network.awg0_router.allowed_ips="$AWG_RTR_CIDR"
+uci set network.awg0_router.persistent_keepalive='25'
+uci set network.awg0_router.route_allowed_ips='1'
+
 uci commit network
 ifup "$AWG_IFACE"
 sleep 3
 
 if ! "$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | grep -qF "$AWG_CLI_IP"; then
-    echo "  ERROR: peer $AWG_CLI_IP not registered"
+    echo "  ERROR: peer phone ($AWG_CLI_IP) not registered"
+    "$AWG_BIN" show "$AWG_IFACE"
+    exit 1
+fi
+if ! "$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | grep -qF "$AWG_RTR_IP"; then
+    echo "  ERROR: peer router ($AWG_RTR_IP) not registered"
     "$AWG_BIN" show "$AWG_IFACE"
     exit 1
 fi
@@ -287,91 +380,37 @@ if [ -n "$ACTUAL_PORT" ] && [ "$ACTUAL_PORT" != "$WGS_PORT" ]; then
     echo "  WARN: awg0 слушает на $ACTUAL_PORT, ожидался $WGS_PORT"
     WGS_PORT="$ACTUAL_PORT"
 fi
-echo "  $AWG_IFACE: UP (peer AllowedIPs $AWG_CLI_CIDR, port $WGS_PORT)"
+echo "  $AWG_IFACE: UP (peers $AWG_CLI_CIDR & $AWG_RTR_CIDR, port $WGS_PORT)"
 pause_step "awg0 up"
 
 # =============================================================================
-echo "[5/12] UI profile + phone.conf generation..."
+echo "[5/12] UI profiles + phone.conf & router.conf generation..."
 # =============================================================================
 uci -q delete wireguard.group_9901
-uci -q delete wireguard.peer_9901
 
 uci set wireguard.group_9901='groups'
 uci set wireguard.group_9901.group_type='2'
 uci set wireguard.group_9901.auth_type='0'
 uci set wireguard.group_9901.group_name='AWG Clients'
 
-# На клиенте AllowedIPs = 0.0.0.0/0 (весь трафик в туннель), адрес сервера берётся из end_point / Endpoint
-uci set wireguard.peer_9901='peers'
-uci set wireguard.peer_9901.group_id='9901'
-uci set wireguard.peer_9901.name='phone'
-uci set wireguard.peer_9901.address_v4="$AWG_CLI_CIDR"
-uci set wireguard.peer_9901.private_key="$CLI_PRIV"
-uci set wireguard.peer_9901.public_key="$SRV_PUB"
-uci set wireguard.peer_9901.end_point="${LAN_IP}:${WGS_PORT}"
-uci set wireguard.peer_9901.allowed_ips='0.0.0.0/0'
-uci set wireguard.peer_9901.dns="$AWG_DNS"
-uci set wireguard.peer_9901.mtu="$AWG_MTU"
-uci set wireguard.peer_9901.persistent_keepalive='25'
-uci set wireguard.peer_9901.presharedkey_enable='0'
-uci set wireguard.peer_9901.local_access='0'
-uci set wireguard.peer_9901.masq='1'
-uci set wireguard.peer_9901.type='1'
-uci set wireguard.peer_9901.jc="$AWG_JC"
-uci set wireguard.peer_9901.jmin="$AWG_JMIN"
-uci set wireguard.peer_9901.jmax="$AWG_JMAX"
-uci set wireguard.peer_9901.s1="$AWG_S1"
-uci set wireguard.peer_9901.s2="$AWG_S2"
-uci set wireguard.peer_9901.h1="$AWG_H1"
-uci set wireguard.peer_9901.h2="$AWG_H2"
-uci set wireguard.peer_9901.h3="$AWG_H3"
-uci set wireguard.peer_9901.h4="$AWG_H4"
-uci commit wireguard
-echo "  UI profile 'phone' -> Address $AWG_CLI_CIDR, Endpoint ${LAN_IP}:${WGS_PORT}, MTU $AWG_MTU, AllowedIPs 0.0.0.0/0"
-
-cat > "$AWG_DIR/phone.conf" << PHONE
-[Interface]
-Address = $AWG_CLI_CIDR
-PrivateKey = $CLI_PRIV
-DNS = $AWG_DNS
-MTU = $AWG_MTU
-Jc = $AWG_JC
-Jmin = $AWG_JMIN
-Jmax = $AWG_JMAX
-S1 = $AWG_S1
-S2 = $AWG_S2
-H1 = $AWG_H1
-H2 = $AWG_H2
-H3 = $AWG_H3
-H4 = $AWG_H4
-
-[Peer]
-AllowedIPs = 0.0.0.0/0
-Endpoint = ${LAN_IP}:${WGS_PORT}
-PersistentKeepalive = 25
-PublicKey = $SRV_PUB
-PHONE
-chmod 600 "$AWG_DIR/phone.conf"
-
 WAN_IP_TMP=$(ip -4 addr show "$WAN_IFACE" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)
 WAN_ENDPOINT_HOST="${WAN_IP_TMP:-<ВНЕШНИЙ_IP_ИЛИ_DDNS>}"
-sed "s|^Endpoint = .*|Endpoint = ${WAN_ENDPOINT_HOST}:${WGS_PORT}|" \
-    "$AWG_DIR/phone.conf" > "$AWG_DIR/phone-wan.conf"
-chmod 600 "$AWG_DIR/phone-wan.conf"
 
-if [ ! -s "$AWG_DIR/phone-wan.conf" ]; then
-    echo "  ERROR: не удалось создать $AWG_DIR/phone-wan.conf"
-    exit 1
-fi
+write_client_uci_and_conf "peer_9901" "phone"  "$AWG_CLI_CIDR" "$CLI_PRIV" "$CLI_PUB" "phone"
+write_client_uci_and_conf "peer_9902" "router" "$AWG_RTR_CIDR" "$RTR_PRIV" "$RTR_PUB" "router"
+uci commit wireguard
 
+echo "  UI profile 'phone'  -> Address $AWG_CLI_CIDR, Endpoint ${LAN_IP}:${WGS_PORT}, MTU $AWG_MTU, AllowedIPs 0.0.0.0/0"
+echo "  UI profile 'router' -> Address $AWG_RTR_CIDR, Endpoint ${LAN_IP}:${WGS_PORT}, MTU $AWG_MTU, AllowedIPs 0.0.0.0/0"
 echo "  phone.conf:     ${LAN_IP}:${WGS_PORT} (MTU=$AWG_MTU)"
+echo "  router.conf:    ${LAN_IP}:${WGS_PORT} (MTU=$AWG_MTU)"
 case "$WAN_IP_TMP" in
     10.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|192.168.*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*)
-        echo "  phone-wan.conf: $WAN_IP_TMP:${WGS_PORT} (WARN: приватный/CGNAT — снаружи не пустит)" ;;
-    "") echo "  phone-wan.conf: <ВНЕШНИЙ_IP_ИЛИ_DDNS>:${WGS_PORT} (WARN: WAN IP не определён)" ;;
-    *)  echo "  phone-wan.conf: $WAN_IP_TMP:${WGS_PORT} (MTU=$AWG_MTU)" ;;
+        echo "  WAN configs:    $WAN_IP_TMP:${WGS_PORT} (WARN: приватный/CGNAT — снаружи не пустит)" ;;
+    "") echo "  WAN configs:    <ВНЕШНИЙ_IP_ИЛИ_DDNS>:${WGS_PORT} (WARN: WAN IP не определён)" ;;
+    *)  echo "  WAN configs:    $WAN_IP_TMP:${WGS_PORT} (MTU=$AWG_MTU)" ;;
 esac
-pause_step "UI + phone.conf ready"
+pause_step "UI + client configs ready"
 
 # =============================================================================
 echo "[6/12] Writing Mihomo config.yaml (all traffic -> PROXY)..."
@@ -493,7 +532,7 @@ echo "[8/12] Routing & firewall (clean add, preserving stock & docker rules)..."
 # =============================================================================
 cp -f /etc/config/firewall /tmp/firewall.bak 2>/dev/null || true
 
-for s in awg_mihomo_utun awg_mihomo_rt_peer_main awg_mihomo_rt_peer_200 awg_mihomo_rt_utun; do
+for s in awg_mihomo_utun awg_mihomo_rt_peer_main awg_mihomo_rt_peer_router awg_mihomo_rt_peer_200 awg_mihomo_rt_utun; do
     uci -q delete "network.$s"
 done
 
@@ -505,6 +544,10 @@ uci set network.awg_mihomo_utun.auto='0'
 uci set network.awg_mihomo_rt_peer_main='route'
 uci set network.awg_mihomo_rt_peer_main.interface="$AWG_IFACE"
 uci set network.awg_mihomo_rt_peer_main.target="$AWG_CLI_CIDR"
+
+uci set network.awg_mihomo_rt_peer_router='route'
+uci set network.awg_mihomo_rt_peer_router.interface="$AWG_IFACE"
+uci set network.awg_mihomo_rt_peer_router.target="$AWG_RTR_CIDR"
 
 uci set network.awg_mihomo_rt_peer_200='route'
 uci set network.awg_mihomo_rt_peer_200.interface="$AWG_IFACE"
@@ -662,8 +705,8 @@ WAN_RULE_PORT=$(uci -q get firewall.awg_mihomo_allow_wan.dest_port || echo "$WGS
 
 echo ""
 echo "=== Self-check ==="
-echo "  AWG subnet:     srv=$AWG_SRV_CIDR  cli=$AWG_CLI_CIDR  mtu=$AWG_MTU"
-echo "  AllowedIPs:     srv=$AWG_CLI_CIDR  cli=0.0.0.0/0 (Endpoint in phone.conf/UI)"
+echo "  AWG subnet:     srv=$AWG_SRV_CIDR  phone=$AWG_CLI_CIDR  router=$AWG_RTR_CIDR  mtu=$AWG_MTU"
+echo "  AllowedIPs:     srv peers=$AWG_CLI_CIDR & $AWG_RTR_CIDR  cli=0.0.0.0/0 (Endpoint in conf/UI)"
 echo "  kmod amneziawg: $(lsmod | grep -q amneziawg && echo LOADED || echo NOT)"
 echo "  $AWG_IFACE:      $(ip link show "$AWG_IFACE" 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
 echo "  listen port:    $("$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | awk '/listening port:/{print $3}') (запрошен $WGS_PORT)"
@@ -682,16 +725,18 @@ echo "  proxy IP:       $PROXY_IP"
 
 echo ""
 echo "============================================================"
-echo "  SETUP COMPLETE (v9.6)"
+echo "  SETUP COMPLETE (v9.7)"
 echo "============================================================"
 echo "  WebUI:          http://${LAN_IP}:9090/ui/?hostname=${LAN_IP}&port=9090"
 echo "  Proxy test:     curl -x http://127.0.0.1:7890 https://api.ipify.org"
-echo "  AWG subnet:     srv $AWG_SRV_CIDR, cli $AWG_CLI_CIDR, MTU $AWG_MTU"
+echo "  AWG subnet:     srv $AWG_SRV_CIDR, phone $AWG_CLI_CIDR, router $AWG_RTR_CIDR, MTU $AWG_MTU"
 echo "  AWG port:       ${WGS_PORT}/udp"
 echo "  Phone (LAN):    $AWG_DIR/phone.conf      -> ${LAN_IP}:${WGS_PORT}"
 echo "  Phone (WAN):    $AWG_DIR/phone-wan.conf  -> ${WAN_ENDPOINT_HOST}:${WGS_PORT}"
+echo "  Router (LAN):   $AWG_DIR/router.conf     -> ${LAN_IP}:${WGS_PORT}"
+echo "  Router (WAN):   $AWG_DIR/router-wan.conf -> ${WAN_ENDPOINT_HOST}:${WGS_PORT}"
 echo "  Mihomo mode:    all traffic -> PROXY (MATCH,PROXY)"
 echo "  Services:       /etc/init.d/mihomo {start|stop|restart}"
 echo "                  $AWG_BIN show $AWG_IFACE"
-echo "  UI profile:     VPN -> WireGuard Client -> phone"
+echo "  UI profiles:    VPN -> WireGuard Client -> phone & router"
 echo "============================================================"
