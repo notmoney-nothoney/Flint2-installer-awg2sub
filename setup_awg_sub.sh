@@ -1,9 +1,11 @@
 #!/bin/sh
 # =============================================================================
-# setup_native_awg.sh v9.5
+# setup_native_awg.sh v9.6
 # AmneziaWG (netifd proto) + native Mihomo, GL-MT6000 (OpenWrt 21.02)
 #
-# Особенности v9.5:
+# Особенности v9.6:
+#   - Добавлен net.ipv4.conf.*.route_localnet=1 и net.ipv4.conf.all.route_localnet=1
+#     для корректного DNAT DNS на 127.0.0.1:1053 (сохраняется в /etc/sysctl.conf).
 #   - Исправлен формат header[User-Agent] в config.yaml (список строк для Mihomo).
 #   - Чистая установка: не удаляет стоковые зоны и правила (в т.ч. docker).
 #   - Без проброса awg0 -> lan; весь трафик клиентов идёт в Mihomo (MATCH,PROXY).
@@ -581,18 +583,23 @@ echo "  firewall backup: /tmp/firewall.bak (stock zones/rules preserved)"
 echo "[9/12] sysctl & reload..."
 # =============================================================================
 for i in awg0 utun; do
-    sysctl -w net.ipv4.conf.$i.accept_local=1 >/dev/null 2>&1 || true
-    sysctl -w net.ipv4.conf.$i.rp_filter=0     >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.$i.accept_local=1   >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.$i.rp_filter=0      >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.$i.route_localnet=1 >/dev/null 2>&1 || true
 done
+sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null 2>&1 || true
 
 touch /etc/sysctl.conf
 sed -i '/# BEGIN MIHOMO_SYSCTL/,/# END MIHOMO_SYSCTL/d' /etc/sysctl.conf
 cat >> /etc/sysctl.conf << SYSCTL
 # BEGIN MIHOMO_SYSCTL
+net.ipv4.conf.all.route_localnet=1
 net.ipv4.conf.awg0.accept_local=1
 net.ipv4.conf.awg0.rp_filter=0
+net.ipv4.conf.awg0.route_localnet=1
 net.ipv4.conf.utun.accept_local=1
 net.ipv4.conf.utun.rp_filter=0
+net.ipv4.conf.utun.route_localnet=1
 # END MIHOMO_SYSCTL
 SYSCTL
 
@@ -601,6 +608,7 @@ sleep 3
 timeout 40 /etc/init.d/firewall reload  || true
 sleep 3
 
+sysctl -p /etc/sysctl.conf >/dev/null 2>&1 || true
 ip link set up dev utun 2>/dev/null || true
 ip rule add iif awg0 lookup 200 priority 50 2>/dev/null || true
 ifup awg_mihomo_utun 2>/dev/null || true
@@ -674,7 +682,7 @@ echo "  proxy IP:       $PROXY_IP"
 
 echo ""
 echo "============================================================"
-echo "  SETUP COMPLETE (v9.5)"
+echo "  SETUP COMPLETE (v9.6)"
 echo "============================================================"
 echo "  WebUI:          http://${LAN_IP}:9090/ui/?hostname=${LAN_IP}&port=9090"
 echo "  Proxy test:     curl -x http://127.0.0.1:7890 https://api.ipify.org"
