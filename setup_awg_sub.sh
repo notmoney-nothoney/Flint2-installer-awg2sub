@@ -1,13 +1,18 @@
 #!/bin/sh
 # =============================================================================
-# setup_awg_sub.sh v9.17
-# AmneziaWG 2.0 (netifd proto, dedicated iface 'awg2sub') + isolated ns/veth
-# for router profile + native Mihomo (customizable tun/ports/tables),
+# setup_awg_sub.sh v9.21
+# AmneziaWG 2.0 on main iface ('awg2sub' -> phone / phone-wan) +
+# simplified AWG on isolated ns/veth ('a2s_ns' -> router) + native Mihomo,
 # GL-MT6000 (OpenWrt 21.02)
 # =============================================================================
 
 SUB_URL="$1"
 AUTO_MODE="$2"
+
+case "$AUTO_MODE" in
+    --auto|-auto|auto) IS_AUTO=1 ;;
+    *) IS_AUTO=0 ;;
+esac
 
 AWG_IFACE="${AWG_IFACE:-awg2sub}"
 
@@ -46,7 +51,7 @@ WGS_PORT="${WGS_PORT:-51821}"
 WGS_PORT_OVERRIDE="${WGS_PORT_OVERRIDE:-0}"
 WGS_PORT_CANDIDATES="51821 51830 51840 51850 51900 51910"
 
-# --- Параметры обфускации AmneziaWG 2.0 -------------------------------------
+# --- AmneziaWG 2.0 для основного интерфейса и phone / phone-wan -----------
 AWG_JC="${AWG_JC:-8}"
 AWG_JMIN="${AWG_JMIN:-200}"
 AWG_JMAX="${AWG_JMAX:-800}"
@@ -59,6 +64,20 @@ AWG_H2="${AWG_H2:-600000000-600010000}"
 AWG_H3="${AWG_H3:-1100000000-1100010000}"
 AWG_H4="${AWG_H4:-1600000000-1600010000}"
 AWG_I1="${AWG_I1:-<r 2><b 0xf04507f6a9061838e35985a72bbf70879238226ebaeca22478c0d5710fa6><rc 60><b 0x15c629f187a1097f914f3291c54fa646b2203719f7685184cf99f3a6abbd>}"
+
+# --- Упрощённые параметры для ns/veth и router ------------------------------
+AWG_NS_JC="${AWG_NS_JC:-3}"
+AWG_NS_JMIN="${AWG_NS_JMIN:-50}"
+AWG_NS_JMAX="${AWG_NS_JMAX:-1000}"
+AWG_NS_S1="${AWG_NS_S1:-75}"
+AWG_NS_S2="${AWG_NS_S2:-75}"
+AWG_NS_S3="${AWG_NS_S3:-}"
+AWG_NS_S4="${AWG_NS_S4:-}"
+AWG_NS_H1="${AWG_NS_H1:-1234567891}"
+AWG_NS_H2="${AWG_NS_H2:-1234567892}"
+AWG_NS_H3="${AWG_NS_H3:-1234567893}"
+AWG_NS_H4="${AWG_NS_H4:-1234567894}"
+AWG_NS_I1="${AWG_NS_I1:-}"
 
 [ -z "$SUB_URL" ] && { echo "Usage: sh $0 \"<SUB_URL>\" [--auto]"; exit 1; }
 
@@ -79,13 +98,13 @@ check_ifname_len "$AWG_NS_IF"
 check_ifname_len "$MIHOMO_TUN_IF"
 
 pause_step() {
-    [ "$AUTO_MODE" = "--auto" ] && return 0
+    [ "$IS_AUTO" -eq 1 ] && return 0
     printf "\n>>> [PAUSE] %s (Enter=continue, q=abort): " "$1"
     read -r a; case "$a" in q|Q) echo "Aborted."; exit 0 ;; esac
 }
 
 ask_yes_no() {
-    [ "$AUTO_MODE" = "--auto" ] && return 0
+    [ "$IS_AUTO" -eq 1 ] && return 0
     printf "%s [Y/n]: " "$1"
     read -r a
     case "$a" in n|N|no|NO|н|Н) return 1 ;; *) return 0 ;; esac
@@ -126,6 +145,14 @@ fetch_url() {
     return 1
 }
 
+apply_awg2_extra_params() {
+    local bin="$1"
+    local ifc="$2"
+    [ -n "$AWG_S3" ] && "$bin" set "$ifc" s3 "$AWG_S3" 2>/dev/null || true
+    [ -n "$AWG_S4" ] && "$bin" set "$ifc" s4 "$AWG_S4" 2>/dev/null || true
+    [ -n "$AWG_I1" ] && "$bin" set "$ifc" i1 "$AWG_I1" 2>/dev/null || true
+}
+
 sanitize_wireguard_config() {
     [ -f /etc/config/wireguard ] || return 0
     cp -f /etc/config/wireguard /tmp/wireguard.bak 2>/dev/null || true
@@ -148,6 +175,18 @@ write_client_uci_and_conf() {
     local ep_port="$8"
     local fprefix="$9"
     local wan_mode="${10}"
+    local p_jc="${11}"
+    local p_jmin="${12}"
+    local p_jmax="${13}"
+    local p_s1="${14}"
+    local p_s2="${15}"
+    local p_s3="${16}"
+    local p_s4="${17}"
+    local p_h1="${18}"
+    local p_h2="${19}"
+    local p_h3="${20}"
+    local p_h4="${21}"
+    local p_i1="${22}"
 
     uci -q delete "wireguard.$sec_id"
     uci set "wireguard.$sec_id=peers"
@@ -165,18 +204,18 @@ write_client_uci_and_conf() {
     uci set "wireguard.$sec_id.local_access=0"
     uci set "wireguard.$sec_id.masq=1"
     uci set "wireguard.$sec_id.type=1"
-    uci set "wireguard.$sec_id.jc=$AWG_JC"
-    uci set "wireguard.$sec_id.jmin=$AWG_JMIN"
-    uci set "wireguard.$sec_id.jmax=$AWG_JMAX"
-    uci set "wireguard.$sec_id.s1=$AWG_S1"
-    uci set "wireguard.$sec_id.s2=$AWG_S2"
-    uci set "wireguard.$sec_id.s3=$AWG_S3"
-    uci set "wireguard.$sec_id.s4=$AWG_S4"
-    uci set "wireguard.$sec_id.h1=$AWG_H1"
-    uci set "wireguard.$sec_id.h2=$AWG_H2"
-    uci set "wireguard.$sec_id.h3=$AWG_H3"
-    uci set "wireguard.$sec_id.h4=$AWG_H4"
-    [ -n "$AWG_I1" ] && uci set "wireguard.$sec_id.i1=$AWG_I1"
+    uci set "wireguard.$sec_id.jc=$p_jc"
+    uci set "wireguard.$sec_id.jmin=$p_jmin"
+    uci set "wireguard.$sec_id.jmax=$p_jmax"
+    uci set "wireguard.$sec_id.s1=$p_s1"
+    uci set "wireguard.$sec_id.s2=$p_s2"
+    [ -n "$p_s3" ] && uci set "wireguard.$sec_id.s3=$p_s3"
+    [ -n "$p_s4" ] && uci set "wireguard.$sec_id.s4=$p_s4"
+    uci set "wireguard.$sec_id.h1=$p_h1"
+    uci set "wireguard.$sec_id.h2=$p_h2"
+    uci set "wireguard.$sec_id.h3=$p_h3"
+    uci set "wireguard.$sec_id.h4=$p_h4"
+    [ -n "$p_i1" ] && uci set "wireguard.$sec_id.i1=$p_i1"
 
     {
         cat << CLIENT_CONF
@@ -185,19 +224,21 @@ Address = $ccidr
 PrivateKey = $cpriv
 DNS = $AWG_DNS
 MTU = $AWG_MTU
-Jc = $AWG_JC
-Jmin = $AWG_JMIN
-Jmax = $AWG_JMAX
-S1 = $AWG_S1
-S2 = $AWG_S2
-S3 = $AWG_S3
-S4 = $AWG_S4
-H1 = $AWG_H1
-H2 = $AWG_H2
-H3 = $AWG_H3
-H4 = $AWG_H4
+Jc = $p_jc
+Jmin = $p_jmin
+Jmax = $p_jmax
+S1 = $p_s1
+S2 = $p_s2
 CLIENT_CONF
-        [ -n "$AWG_I1" ] && printf 'I1 = %s\n' "$AWG_I1"
+        [ -n "$p_s3" ] && printf 'S3 = %s\n' "$p_s3"
+        [ -n "$p_s4" ] && printf 'S4 = %s\n' "$p_s4"
+        cat << CLIENT_H
+H1 = $p_h1
+H2 = $p_h2
+H3 = $p_h3
+H4 = $p_h4
+CLIENT_H
+        [ -n "$p_i1" ] && printf 'I1 = %s\n' "$p_i1"
         cat << CLIENT_PEER
 
 [Peer]
@@ -231,7 +272,7 @@ if [ "$AWG_MISSING" = "1" ]; then
     if ask_yes_no "Install AmneziaWG via amneziawg-install.sh?"; then
         INSTALL_URL="https://raw.githubusercontent.com/Slava-Shchipunov/awg-openwrt/refs/heads/master/amneziawg-install.sh"
         fetch_url "$INSTALL_URL" /tmp/amneziawg-install.sh || true
-        if [ "$AUTO_MODE" = "--auto" ]; then
+        if [ "$IS_AUTO" -eq 1 ]; then
             sh /tmp/amneziawg-install.sh < /dev/null || true
         else
             sh /tmp/amneziawg-install.sh || true
@@ -279,7 +320,7 @@ if port_busy "$WGS_PORT"; then
         fi
     done
     [ -z "$NEW_PORT" ] && { echo "ERROR: all candidate ports busy ($WGS_PORT_CANDIDATES)"; exit 1; }
-    if [ "$AUTO_MODE" = "--auto" ]; then
+    if [ "$IS_AUTO" -eq 1 ]; then
         WGS_PORT="$NEW_PORT"
     else
         printf "Port [%s]: " "$NEW_PORT"
@@ -315,8 +356,10 @@ Jmin = $AWG_JMIN
 Jmax = $AWG_JMAX
 S1 = $AWG_S1
 S2 = $AWG_S2
-S3 = $AWG_S3
-S4 = $AWG_S4
+EOF
+    [ -n "$AWG_S3" ] && printf 'S3 = %s\n' "$AWG_S3"
+    [ -n "$AWG_S4" ] && printf 'S4 = %s\n' "$AWG_S4"
+    cat << EOF
 H1 = $AWG_H1
 H2 = $AWG_H2
 H3 = $AWG_H3
@@ -346,18 +389,18 @@ NS_SRV_CIDR="$NS_SRV_CIDR"
 AWG_RTR_IP="$AWG_RTR_IP"
 AWG_RTR_CIDR="$AWG_RTR_CIDR"
 AWG_MTU="$AWG_MTU"
-AWG_JC="$AWG_JC"
-AWG_JMIN="$AWG_JMIN"
-AWG_JMAX="$AWG_JMAX"
-AWG_S1="$AWG_S1"
-AWG_S2="$AWG_S2"
-AWG_S3="$AWG_S3"
-AWG_S4="$AWG_S4"
-AWG_H1="$AWG_H1"
-AWG_H2="$AWG_H2"
-AWG_H3="$AWG_H3"
-AWG_H4="$AWG_H4"
-AWG_I1="$AWG_I1"
+AWG_JC="$AWG_NS_JC"
+AWG_JMIN="$AWG_NS_JMIN"
+AWG_JMAX="$AWG_NS_JMAX"
+AWG_S1="$AWG_NS_S1"
+AWG_S2="$AWG_NS_S2"
+AWG_S3="$AWG_NS_S3"
+AWG_S4="$AWG_NS_S4"
+AWG_H1="$AWG_NS_H1"
+AWG_H2="$AWG_NS_H2"
+AWG_H3="$AWG_NS_H3"
+AWG_H4="$AWG_NS_H4"
+AWG_I1="$AWG_NS_I1"
 NS_SRV_PRIV="$NS_SRV_PRIV"
 RTR_PUB="$RTR_PUB"
 MIHOMO_TUN_IF="$MIHOMO_TUN_IF"
@@ -366,7 +409,7 @@ NS_RT_TABLE="$NS_RT_TABLE"
 NSENV
 chmod 600 "$AWG_DIR/ns_awg.env"
 
-echo "[4/12] Bringing up $AWG_IFACE via netifd..."
+echo "[4/12] Bringing up $AWG_IFACE via netifd + AWG 2.0 extra params..."
 ifdown "$AWG_IFACE" >/dev/null 2>&1 || true
 ip link delete dev "$AWG_IFACE" 2>/dev/null || true
 sleep 1
@@ -385,8 +428,8 @@ uci set "network.${AWG_IFACE}.awg_jmin=$AWG_JMIN"
 uci set "network.${AWG_IFACE}.awg_jmax=$AWG_JMAX"
 uci set "network.${AWG_IFACE}.awg_s1=$AWG_S1"
 uci set "network.${AWG_IFACE}.awg_s2=$AWG_S2"
-uci set "network.${AWG_IFACE}.awg_s3=$AWG_S3"
-uci set "network.${AWG_IFACE}.awg_s4=$AWG_S4"
+[ -n "$AWG_S3" ] && uci set "network.${AWG_IFACE}.awg_s3=$AWG_S3"
+[ -n "$AWG_S4" ] && uci set "network.${AWG_IFACE}.awg_s4=$AWG_S4"
 uci set "network.${AWG_IFACE}.awg_h1=$AWG_H1"
 uci set "network.${AWG_IFACE}.awg_h2=$AWG_H2"
 uci set "network.${AWG_IFACE}.awg_h3=$AWG_H3"
@@ -408,6 +451,7 @@ if ! "$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | grep -qF "$AWG_CLI_IP"; then
     "$AWG_BIN" show "$AWG_IFACE"
     exit 1
 fi
+apply_awg2_extra_params "$AWG_BIN" "$AWG_IFACE"
 ACTUAL_PORT=$("$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | awk '/listening port:/{print $3}')
 [ -n "$ACTUAL_PORT" ] && [ "$ACTUAL_PORT" != "$WGS_PORT" ] && WGS_PORT="$ACTUAL_PORT"
 pause_step "$AWG_IFACE up"
@@ -424,8 +468,16 @@ uci set "wireguard.group_9901.group_name=AWG2SUB"
 WAN_IP_TMP=$(ip -4 addr show "$WAN_IFACE" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)
 WAN_ENDPOINT_HOST="${WAN_IP_TMP:-<ВНЕШНИЙ_IP_ИЛИ_DDNS>}"
 
-write_client_uci_and_conf "peer_9901" "9901" "phone"  "$AWG_CLI_CIDR" "$CLI_PRIV" "$SRV_PUB"    "${LAN_IP}"   "$WGS_PORT"    "phone"  "1"
-write_client_uci_and_conf "peer_9902" "9901" "router" "$AWG_RTR_CIDR" "$RTR_PRIV" "$NS_SRV_PUB" "${VETH_N_IP}" "$AWG_NS_PORT" "router" "0"
+write_client_uci_and_conf "peer_9901" "9901" "phone" "$AWG_CLI_CIDR" "$CLI_PRIV" "$SRV_PUB" \
+    "${LAN_IP}" "$WGS_PORT" "phone" "1" \
+    "$AWG_JC" "$AWG_JMIN" "$AWG_JMAX" "$AWG_S1" "$AWG_S2" "$AWG_S3" "$AWG_S4" \
+    "$AWG_H1" "$AWG_H2" "$AWG_H3" "$AWG_H4" "$AWG_I1"
+
+write_client_uci_and_conf "peer_9902" "9901" "router" "$AWG_RTR_CIDR" "$RTR_PRIV" "$NS_SRV_PUB" \
+    "${VETH_N_IP}" "$AWG_NS_PORT" "router" "0" \
+    "$AWG_NS_JC" "$AWG_NS_JMIN" "$AWG_NS_JMAX" "$AWG_NS_S1" "$AWG_NS_S2" "$AWG_NS_S3" "$AWG_NS_S4" \
+    "$AWG_NS_H1" "$AWG_NS_H2" "$AWG_NS_H3" "$AWG_NS_H4" "$AWG_NS_I1"
+
 uci commit wireguard
 pause_step "UI + client configs ready"
 
@@ -454,6 +506,9 @@ dns:
   listen: 0.0.0.0:$MIHOMO_DNS_PORT
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
+  default-nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
   nameserver:
     - https://1.1.1.1/dns-query#PROXY
     - https://8.8.8.8/dns-query#PROXY
@@ -530,8 +585,15 @@ cat > "/etc/hotplug.d/iface/50-${AWG_IFACE}-rule" << HOTPLUG
 #!/bin/sh
 [ "\$INTERFACE" = "$AWG_IFACE" ] || exit 0
 case "\$ACTION" in
-    ifup)   ip rule add iif $AWG_IFACE lookup $PHONE_RT_TABLE priority 50 2>/dev/null || true ;;
-    ifdown) ip rule del iif $AWG_IFACE lookup $PHONE_RT_TABLE priority 50 2>/dev/null || true ;;
+    ifup)
+        ip rule add iif $AWG_IFACE lookup $PHONE_RT_TABLE priority 50 2>/dev/null || true
+        [ -n "$AWG_S3" ] && /usr/bin/awg set $AWG_IFACE s3 "$AWG_S3" 2>/dev/null || true
+        [ -n "$AWG_S4" ] && /usr/bin/awg set $AWG_IFACE s4 "$AWG_S4" 2>/dev/null || true
+        [ -n "$AWG_I1" ] && /usr/bin/awg set $AWG_IFACE i1 "$AWG_I1" 2>/dev/null || true
+        ;;
+    ifdown)
+        ip rule del iif $AWG_IFACE lookup $PHONE_RT_TABLE priority 50 2>/dev/null || true
+        ;;
 esac
 HOTPLUG
 chmod +x "/etc/hotplug.d/iface/50-${AWG_IFACE}-rule"
@@ -715,13 +777,13 @@ apply_ns_and_host() {
     printf '%s\n' "$NS_SRV_PRIV" > /tmp/ns_srv.key
     chmod 600 /tmp/ns_srv.key
 
-    ip netns exec "$NS_NAME" "$AWG_BIN" set "$AWG_NS_IF" \
-        private-key /tmp/ns_srv.key \
-        listen-port "$AWG_NS_PORT" \
-        jc "$AWG_JC" jmin "$AWG_JMIN" jmax "$AWG_JMAX" \
-        s1 "$AWG_S1" s2 "$AWG_S2" s3 "$AWG_S3" s4 "$AWG_S4" \
-        h1 "$AWG_H1" h2 "$AWG_H2" h3 "$AWG_H3" h4 "$AWG_H4" \
-        peer "$RTR_PUB" allowed-ips "$AWG_RTR_CIDR" persistent-keepalive 25
+    NS_SET_ARGS="private-key /tmp/ns_srv.key listen-port $AWG_NS_PORT jc $AWG_JC jmin $AWG_JMIN jmax $AWG_JMAX s1 $AWG_S1 s2 $AWG_S2"
+    [ -n "$AWG_S3" ] && NS_SET_ARGS="$NS_SET_ARGS s3 $AWG_S3"
+    [ -n "$AWG_S4" ] && NS_SET_ARGS="$NS_SET_ARGS s4 $AWG_S4"
+    NS_SET_ARGS="$NS_SET_ARGS h1 $AWG_H1 h2 $AWG_H2 h3 $AWG_H3 h4 $AWG_H4 peer $RTR_PUB allowed-ips $AWG_RTR_CIDR persistent-keepalive 25"
+
+    # shellcheck disable=SC2086
+    ip netns exec "$NS_NAME" "$AWG_BIN" set "$AWG_NS_IF" $NS_SET_ARGS
 
     if [ -n "$AWG_I1" ]; then
         ip netns exec "$NS_NAME" "$AWG_BIN" set "$AWG_NS_IF" i1 "$AWG_I1" 2>/dev/null || true
@@ -830,6 +892,7 @@ timeout 40 /etc/init.d/firewall reload  >/dev/null 2>&1 || true
 sleep 3
 
 sysctl -p /etc/sysctl.conf >/dev/null 2>&1 || true
+apply_awg2_extra_params "$AWG_BIN" "$AWG_IFACE"
 ip link set up dev "$MIHOMO_TUN_IF" 2>/dev/null || true
 ip rule add iif "$AWG_IFACE" lookup "$PHONE_RT_TABLE" priority 50 2>/dev/null || true
 sleep 2
@@ -845,6 +908,7 @@ if fetch_url "$UI_URL" /tmp/ui.tgz || \
     tar -xzf /tmp/ui.tgz -C "$MIHOMO_DIR/ui" && rm -f /tmp/ui.tgz
     /etc/init.d/mihomo restart
     sleep 3
+    apply_awg2_extra_params "$AWG_BIN" "$AWG_IFACE"
     /etc/init.d/awg-ns restart
 else
     rm -f /tmp/ui.tgz
@@ -858,7 +922,7 @@ for item in "$MIHOMO_DIR" "$AWG_DIR" /etc/sysctl.conf /etc/init.d/mihomo /etc/in
     grep -qxF "$item" /etc/sysupgrade.conf 2>/dev/null || echo "$item" >> /etc/sysupgrade.conf
 done
 
-if ask_yes_no "Print QR code for phone.conf in console?"; then
+if [ "$IS_AUTO" -eq 0 ] && ask_yes_no "Print QR code for phone.conf in console?"; then
     command -v qrencode >/dev/null 2>&1 || opkg install qrencode >/dev/null 2>&1 || true
     if command -v qrencode >/dev/null 2>&1; then
         qrencode -t ANSIUTF8 -m 1 < "$AWG_DIR/phone.conf" 2>/dev/null || \
@@ -874,7 +938,7 @@ PROXY_IP=$(timeout 15 curl -x "http://127.0.0.1:${MIHOMO_MIXED_PORT}" -4 -s http
 
 echo "=== Self-check ==="
 echo "  $AWG_IFACE:    $(ip link show "$AWG_IFACE" 2>/dev/null | grep -q UP && echo UP || echo DOWN) (${WGS_PORT}/udp, phone $AWG_CLI_CIDR, tbl $PHONE_RT_TABLE, AWG 2.0)"
-echo "  ns/veth:    $(ip link show "$VETH_HOST" 2>/dev/null | grep -q UP && echo UP || echo DOWN) / $(ip netns exec "$NS_NAME" ip link show "$AWG_NS_IF" 2>/dev/null | grep -q UP && echo UP || echo DOWN) (${AWG_NS_PORT}/udp, router $AWG_RTR_CIDR, tbl $NS_RT_TABLE)"
+echo "  ns/veth:    $(ip link show "$VETH_HOST" 2>/dev/null | grep -q UP && echo UP || echo DOWN) / $(ip netns exec "$NS_NAME" ip link show "$AWG_NS_IF" 2>/dev/null | grep -q UP && echo UP || echo DOWN) (${AWG_NS_PORT}/udp, router $AWG_RTR_CIDR, tbl $NS_RT_TABLE, simplified AWG)"
 echo "  mihomo/tun: $(pgrep -f '/usr/bin/mihomo' >/dev/null && echo RUNNING || echo DOWN) / $(ip link show "$MIHOMO_TUN_IF" 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
 echo "  proxy IP:   $PROXY_IP"
 echo "  WebUI:      http://${LAN_IP}:${MIHOMO_API_PORT}/ui/?hostname=${LAN_IP}&port=${MIHOMO_API_PORT}"
