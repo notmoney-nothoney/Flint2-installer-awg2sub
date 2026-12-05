@@ -1,6 +1,10 @@
+```sh
+05.12.2026 - Проверено, работает. GL.iNet Flint 2 (`GL-MT6000`) Stable 4.11.3 (OpenWrt 21.02-SNAPSHOT r15812+1103-46b6ee7ffc)
+```
+
 # Flint2 AWG2SUB + Mihomo
 
-Скрипт устанавливает (рядом со штатным Glinet) Нативный сервер AmneziaWG (`awg2sub`) + Mihomo (`Clash.Meta`) для GL.iNet Flint 2 (`GL-MT6000`).
+Скрипт устанавливает (рядом со штатным Glinet) Нативный сервер AmneziaWG (`awg2sub`) + Mihomo (`Clash.Meta`) для GL.iNet Flint 2.
 
 Без Docker. Не конфликтует со штатным `wgserver` и существующими профилями/зонами GL.iNet.
 
@@ -10,7 +14,7 @@
 
 ## Требования
 
-- GL.iNet Flint 2 (`GL-MT6000`). Проверенно: Stable 4.11.3 (OpenWrt 21.02-SNAPSHOT r15812+1103-46b6ee7ffc)
+- GL.iNet Flint 2 (`GL-MT6000`) stable or beta.
 - Ссылка на подписку в формате Clash / Mihomo
 - Резервная копия: **GL.iNet UI → System → Backup / Flash Firmware → Generate archive**
 
@@ -18,13 +22,15 @@
 
 ## Установка
 
+Перед применением любых изменений на своём устройстве обязательно создайте резервную копию конфигурации.
+
 ### Одна команда
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/notmoney-nothoney/Flint2-installer-awg2sub/main/setup_awg_sub.sh \
   -o /root/setup_awg_sub.sh && \
 chmod +x /root/setup_awg_sub.sh && \
-sh /root/setup_awg_sub.sh "https://your-provider.com/sub/YOUR_TOKEN" --auto
+sh /root/setup_awg_sub.sh "https://your-provider.com/sub/YOUR_TOKEN"
 ```
 
 Замените `https://your-provider.com/sub/YOUR_TOKEN` на вашу ссылку подписки.
@@ -112,4 +118,8 @@ sh /root/uninstall_awg_sub.sh
 
 ## Отказ от ответственности
 
-Проект предоставляется «как есть» для администрирования **собственных** сетевых устройств. Автор не несёт ответственности за последствия использования. Перед запуском сделайте резервную копию.
+Материалы и скрипты данного репозитория опубликованы исключительно в **ознакомительных, образовательных и научно-исследовательских целях** для изучения принципов маршрутизации, работы сетевых пространств имён (network namespaces) и настройки туннельных протоколов на собственном оборудовании.
+
+Автор не призывает к нарушению законодательства каких-либо стран, не поощряет обход установленных ограничений и не несёт ответственности за любое прямое или косвенное использование представленной информации. Весь код предоставляется по принципу «как есть» (as-is) без каких-либо гарантий.
+
+Проект распространяется под лицензией **MIT License**.
