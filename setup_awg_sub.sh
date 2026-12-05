@@ -1,21 +1,22 @@
 #!/bin/sh
 # =============================================================================
-# setup_awg_sub.sh v9.10
+# setup_awg_sub.sh v9.12
 # AmneziaWG (netifd proto) + isolated ns_awg/veth for router profile +
 # native Mihomo, GL-MT6000 (OpenWrt 21.02)
 #
-# Особенности v9.10:
+# Особенности v9.12:
+#   - Создаёт отдельную группу group_9901 ('AWG Clients') и добавляет туда
+#     'phone' (peer_9901) и 'router' (peer_9902) без кавычек-артефактов,
+#     не удаляя существующие группы и профили.
+#   - Автоочистка битых строк в /etc/config/wireguard перед uci commit.
 #   - 'phone' (10.66.0.2/32) -> основной awg0 (51821/udp, table 200 -> utun -> Mihomo).
-#   - 'router' (10.66.1.3/32, peer_9902 в UI и router.conf) -> изолированный
-#     namespace ns_awg + veth (veth_awg_h <-> veth_awg_n) + awg_ns (51822/udp)
-#     -> table 201 -> utun -> Mihomo.
-#   - Скрипт НЕ поднимает wgclient3 сам; hotplug (/etc/hotplug.d/iface/51-awg-ns-wgclient)
-#     и /etc/init.d/awg-ns автоматически прописывают маршрут до endpoint в
-#     таблицу 100N для любого поднятого wgclientN (wgclient1, wgclient2, wgclient3...).
+#   - 'router' (10.66.1.3/32, router.conf) -> изолированный namespace ns_awg +
+#     veth (veth_awg_h <-> veth_awg_n) + awg_ns (51822/udp) -> table 201 -> utun -> Mihomo.
+#   - hotplug (/etc/hotplug.d/iface/51-awg-ns-wgclient) и /etc/init.d/awg-ns
+#     прописывают маршрут до endpoint в таблицу 100N для любого поднятого wgclientN.
 #   - Защита от -EEXIST / r-awg_ns в sysfs при перезапусках awg-ns.
 #   - net.ipv4.conf.*.route_localnet=1 для DNAT DNS на 127.0.0.1:1053.
 #   - Чистая установка: не удаляет стоковые зоны и правила (в т.ч. docker).
-#   - Без проброса awg0 -> lan; весь трафик клиентов идёт в Mihomo (MATCH,PROXY).
 # =============================================================================
 
 SUB_URL="$1"
@@ -105,21 +106,34 @@ fetch_url() {
     return 1
 }
 
+sanitize_wireguard_config() {
+    [ -f /etc/config/wireguard ] || return 0
+    cp -f /etc/config/wireguard /tmp/wireguard.bak 2>/dev/null || true
+    awk '
+        /^config .*peer_990[12]/ { skip=1; next }
+        /^config '\''/ { skip=1; next }
+        /^config / { skip=0 }
+        !skip { print }
+    ' /etc/config/wireguard > /tmp/wireguard.clean && mv /tmp/wireguard.clean /etc/config/wireguard
+}
+
 write_client_uci_and_conf() {
+    # $1=sec_id $2=gid $3=name $4=cidr $5=priv $6=srv_pub $7=endpoint_ip $8=endpoint_port $9=fprefix $10=wan_mode
     local sec_id="$1"
-    local cname="$2"
-    local ccidr="$3"
-    local cpriv="$4"
-    local spub="$5"
-    local ep_ip="$6"
-    local ep_port="$7"
-    local fprefix="$8"
-    local wan_mode="$9"
+    local gid="$2"
+    local cname="$3"
+    local ccidr="$4"
+    local cpriv="$5"
+    local spub="$6"
+    local ep_ip="$7"
+    local ep_port="$8"
+    local fprefix="$9"
+    local wan_mode="${10}"
 
     uci -q delete "wireguard.$sec_id"
-    uci set "wireguard.$sec_id='peers'"
-    uci set "wireguard.$sec_id.group_id='9901'"
-    uci set "wireguard.$sec_id.name='$cname'"
+    uci set "wireguard.$sec_id=peers"
+    uci set "wireguard.$sec_id.group_id=$gid"
+    uci set "wireguard.$sec_id.name=$cname"
     uci set "wireguard.$sec_id.address_v4=$ccidr"
     uci set "wireguard.$sec_id.private_key=$cpriv"
     uci set "wireguard.$sec_id.public_key=$spub"
@@ -385,22 +399,24 @@ echo "  $AWG_IFACE: UP (peer AllowedIPs $AWG_CLI_CIDR, port $WGS_PORT)"
 pause_step "awg0 up"
 
 # =============================================================================
-echo "[5/12] UI profiles + phone.conf & router.conf generation..."
+echo "[5/12] UI profiles (new group_9901) + phone.conf & router.conf generation..."
 # =============================================================================
-uci -q delete wireguard.group_9901
+sanitize_wireguard_config
 
-uci set wireguard.group_9901='groups'
-uci set wireguard.group_9901.group_type='2'
-uci set wireguard.group_9901.auth_type='0'
-uci set wireguard.group_9901.group_name='AWG Clients'
+uci -q delete wireguard.group_9901
+uci set wireguard.group_9901=groups
+uci set wireguard.group_9901.group_type=2
+uci set wireguard.group_9901.auth_type=0
+uci set "wireguard.group_9901.group_name=AWG Clients"
 
 WAN_IP_TMP=$(ip -4 addr show "$WAN_IFACE" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)
 WAN_ENDPOINT_HOST="${WAN_IP_TMP:-<ВНЕШНИЙ_IP_ИЛИ_DDNS>}"
 
-write_client_uci_and_conf "peer_9901" "phone"  "$AWG_CLI_CIDR" "$CLI_PRIV" "$SRV_PUB"    "${LAN_IP}"   "$WGS_PORT"    "phone"  "1"
-write_client_uci_and_conf "peer_9902" "router" "$AWG_RTR_CIDR" "$RTR_PRIV" "$NS_SRV_PUB" "${VETH_N_IP}" "$AWG_NS_PORT" "router" "0"
+write_client_uci_and_conf "peer_9901" "9901" "phone"  "$AWG_CLI_CIDR" "$CLI_PRIV" "$SRV_PUB"    "${LAN_IP}"   "$WGS_PORT"    "phone"  "1"
+write_client_uci_and_conf "peer_9902" "9901" "router" "$AWG_RTR_CIDR" "$RTR_PRIV" "$NS_SRV_PUB" "${VETH_N_IP}" "$AWG_NS_PORT" "router" "0"
 uci commit wireguard
 
+echo "  UI group:   group_9901 ('AWG Clients', existing profiles preserved)"
 echo "  UI profile 'phone'  -> Address $AWG_CLI_CIDR, Endpoint ${LAN_IP}:${WGS_PORT}, MTU $AWG_MTU, AllowedIPs 0.0.0.0/0"
 echo "  UI profile 'router' -> Address $AWG_RTR_CIDR, Endpoint ${VETH_N_IP}:${AWG_NS_PORT} (ns_awg), MTU $AWG_MTU, AllowedIPs 0.0.0.0/0"
 echo "  phone.conf:     ${LAN_IP}:${WGS_PORT} (MTU=$AWG_MTU)"
@@ -527,7 +543,6 @@ esac
 HOTPLUG
 chmod +x /etc/hotplug.d/iface/50-awg0-rule
 
-# Автопрописка маршрута до endpoint ns_awg в таблицу 100N при подъёме любого wgclientN
 cat > /etc/hotplug.d/iface/51-awg-ns-wgclient << 'HOTPLUG_WGC'
 #!/bin/sh
 case "$INTERFACE" in
@@ -916,7 +931,7 @@ echo "  proxy IP:       $PROXY_IP"
 
 echo ""
 echo "============================================================"
-echo "  SETUP COMPLETE (v9.10)"
+echo "  SETUP COMPLETE (v9.12)"
 echo "============================================================"
 echo "  WebUI:          http://${LAN_IP}:9090/ui/?hostname=${LAN_IP}&port=9090"
 echo "  Proxy test:     curl -x http://127.0.0.1:7890 https://api.ipify.org"
