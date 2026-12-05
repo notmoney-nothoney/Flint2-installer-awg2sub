@@ -1,6 +1,6 @@
 #!/bin/sh
 # =============================================================================
-# setup_awg_sub.sh v9.15
+# setup_awg_sub.sh v9.16
 # AmneziaWG (netifd proto, dedicated iface 'awg2sub') + isolated ns/veth
 # for router profile + native Mihomo (customizable tun/ports/tables),
 # GL-MT6000 (OpenWrt 21.02)
@@ -9,16 +9,15 @@
 SUB_URL="$1"
 AUTO_MODE="$2"
 
-# --- Кастомизируемые имена интерфейсов, namespace, портов и таблиц ---------
 AWG_IFACE="${AWG_IFACE:-awg2sub}"
 
 NS_NAME="${NS_NAME:-ns_awg2sub}"
 VETH_HOST="${VETH_HOST:-veth_a2s_h}"
 VETH_NS="${VETH_NS:-veth_a2s_n}"
-AWG_NS_IF="${AWG_NS_IF:-awg2sub_ns}"
+AWG_NS_IF="${AWG_NS_IF:-a2s_ns}"
 AWG_NS_PORT="${AWG_NS_PORT:-51822}"
 
-MIHOMO_TUN_IF="${MIHOMO_TUN_IF:-awg2sub_tun}"
+MIHOMO_TUN_IF="${MIHOMO_TUN_IF:-a2s_tun}"
 MIHOMO_DIR="${MIHOMO_DIR:-/etc/mihomo}"
 MIHOMO_MIXED_PORT="${MIHOMO_MIXED_PORT:-7890}"
 MIHOMO_API_PORT="${MIHOMO_API_PORT:-9090}"
@@ -27,7 +26,6 @@ MIHOMO_DNS_PORT="${MIHOMO_DNS_PORT:-1053}"
 PHONE_RT_TABLE="${PHONE_RT_TABLE:-200}"
 NS_RT_TABLE="${NS_RT_TABLE:-201}"
 
-# --- Подсеть и параметры AWG -------------------------------------------------
 AWG_SRV_IP="${AWG_SRV_IP:-10.66.0.1}"
 AWG_CLI_IP="${AWG_CLI_IP:-10.66.0.2}"
 AWG_SRV_CIDR="${AWG_SRV_CIDR:-${AWG_SRV_IP}/32}"
@@ -246,7 +244,7 @@ WAN_IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
 [ -z "$WAN_IFACE" ] && WAN_IFACE=$(uci -q get network.wan.device || echo "pppoe-wan")
 
 if port_busy "$WGS_PORT" && ip link show "$AWG_IFACE" >/dev/null 2>&1; then
-    ifdown "$AWG_IFACE" 2>/dev/null || true
+    ifdown "$AWG_IFACE" >/dev/null 2>&1 || true
     ip link delete dev "$AWG_IFACE" 2>/dev/null || true
     sleep 2
 fi
@@ -339,7 +337,7 @@ NSENV
 chmod 600 "$AWG_DIR/ns_awg.env"
 
 echo "[4/12] Bringing up $AWG_IFACE via netifd..."
-ifdown "$AWG_IFACE" 2>/dev/null || true
+ifdown "$AWG_IFACE" >/dev/null 2>&1 || true
 ip link delete dev "$AWG_IFACE" 2>/dev/null || true
 sleep 1
 
@@ -797,7 +795,6 @@ sleep 3
 sysctl -p /etc/sysctl.conf >/dev/null 2>&1 || true
 ip link set up dev "$MIHOMO_TUN_IF" 2>/dev/null || true
 ip rule add iif "$AWG_IFACE" lookup "$PHONE_RT_TABLE" priority 50 2>/dev/null || true
-ifup awg_mihomo_utun 2>/dev/null || true
 sleep 2
 
 /etc/init.d/awg-ns start
