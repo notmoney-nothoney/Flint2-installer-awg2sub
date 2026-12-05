@@ -1,9 +1,10 @@
 #!/bin/sh
 # =============================================================================
-# setup_native_awg.sh v9.4
+# setup_native_awg.sh v9.5
 # AmneziaWG (netifd proto) + native Mihomo, GL-MT6000 (OpenWrt 21.02)
 #
-# Особенности v9.4:
+# Особенности v9.5:
+#   - Исправлен формат header[User-Agent] в config.yaml (список строк для Mihomo).
 #   - Чистая установка: не удаляет стоковые зоны и правила (в т.ч. docker).
 #   - Без проброса awg0 -> lan; весь трафик клиентов идёт в Mihomo (MATCH,PROXY).
 #   - В phone.conf / phone-wan.conf / UI-профиле задаётся MTU; AllowedIPs на
@@ -408,7 +409,8 @@ proxy-providers:
     interval: 3600
     path: ./sub.yaml
     header:
-      User-Agent: "clash.meta"
+      User-Agent:
+        - "clash.meta"
     health-check:
       enable: true
       url: http://www.gstatic.com/generate_204
@@ -672,7 +674,7 @@ echo "  proxy IP:       $PROXY_IP"
 
 echo ""
 echo "============================================================"
-echo "  SETUP COMPLETE (v9.4)"
+echo "  SETUP COMPLETE (v9.5)"
 echo "============================================================"
 echo "  WebUI:          http://${LAN_IP}:9090/ui/?hostname=${LAN_IP}&port=9090"
 echo "  Proxy test:     curl -x http://127.0.0.1:7890 https://api.ipify.org"
