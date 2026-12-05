@@ -27,27 +27,6 @@ sh /root/setup_awg_sub.sh "https://your-provider.com/sub/YOUR_TOKEN" --auto
 
 Замените `https://your-provider.com/sub/YOUR_TOKEN` на вашу ссылку подписки.
 
-### Кастомизация и параметры
-
-Скрипт поддерживает переопределение интерфейсов, namespace, портов, таблиц маршрутизации и подсетей через переменные окружения:
-
-```sh
-# другой порт основного интерфейса и ns-сервера
-WGS_PORT=51830 AWG_NS_PORT=51831 \
-  sh /root/setup_awg_sub.sh "URL" --auto
-
-# другая подсеть телефона
-AWG_SRV_IP=10.77.0.1 AWG_CLI_IP=10.77.0.2 \
-  sh /root/setup_awg_sub.sh "URL" --auto
-
-# кастомные имена интерфейсов (до 15 символов) и namespace
-AWG_IFACE="awg2sub" NS_NAME="ns_awg2sub" VETH_HOST="veth_a2s_h" VETH_NS="veth_a2s_n" \
-AWG_NS_IF="a2s_ns" MIHOMO_TUN_IF="a2s_tun" \
-  sh /root/setup_awg_sub.sh "URL" --auto
-```
-
-> **Совет:** запускайте с флагом `--auto`, чтобы не останавливаться на интерактивных паузах.
-
 ### Проверка успеха
 
 В конце скрипт выводит self-check. Ожидаемо:
