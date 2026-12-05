@@ -1,6 +1,6 @@
 #!/bin/sh
 # =============================================================================
-# setup_awg_sub.sh v9.21
+# setup_awg_sub.sh v9.22
 # AmneziaWG 2.0 on main iface ('awg2sub' -> phone / phone-wan) +
 # simplified AWG on isolated ns/veth ('a2s_ns' -> router) + native Mihomo,
 # GL-MT6000 (OpenWrt 21.02)
@@ -151,6 +151,18 @@ apply_awg2_extra_params() {
     [ -n "$AWG_S3" ] && "$bin" set "$ifc" s3 "$AWG_S3" 2>/dev/null || true
     [ -n "$AWG_S4" ] && "$bin" set "$ifc" s4 "$AWG_S4" 2>/dev/null || true
     [ -n "$AWG_I1" ] && "$bin" set "$ifc" i1 "$AWG_I1" 2>/dev/null || true
+}
+
+apply_phone_routing_and_dns() {
+    ip rule add iif "$AWG_IFACE" lookup "$PHONE_RT_TABLE" priority 50 2>/dev/null || true
+    if ip link show "$MIHOMO_TUN_IF" >/dev/null 2>&1; then
+        ip link set up dev "$MIHOMO_TUN_IF" 2>/dev/null || true
+        ip route replace default dev "$MIHOMO_TUN_IF" table "$PHONE_RT_TABLE" 2>/dev/null || true
+    fi
+    for p in udp tcp; do
+        iptables -w -t nat -C PREROUTING -i "$AWG_IFACE" -p "$p" --dport 53 -j DNAT --to-destination "127.0.0.1:${MIHOMO_DNS_PORT}" 2>/dev/null || \
+            iptables -w -t nat -I PREROUTING 1 -i "$AWG_IFACE" -p "$p" --dport 53 -j DNAT --to-destination "127.0.0.1:${MIHOMO_DNS_PORT}" 2>/dev/null || true
+    done
 }
 
 sanitize_wireguard_config() {
@@ -587,6 +599,14 @@ cat > "/etc/hotplug.d/iface/50-${AWG_IFACE}-rule" << HOTPLUG
 case "\$ACTION" in
     ifup)
         ip rule add iif $AWG_IFACE lookup $PHONE_RT_TABLE priority 50 2>/dev/null || true
+        if ip link show "$MIHOMO_TUN_IF" >/dev/null 2>&1; then
+            ip link set up dev "$MIHOMO_TUN_IF" 2>/dev/null || true
+            ip route replace default dev "$MIHOMO_TUN_IF" table $PHONE_RT_TABLE 2>/dev/null || true
+        fi
+        for p in udp tcp; do
+            iptables -w -t nat -C PREROUTING -i $AWG_IFACE -p \$p --dport 53 -j DNAT --to-destination "127.0.0.1:${MIHOMO_DNS_PORT}" 2>/dev/null || \
+                iptables -w -t nat -I PREROUTING 1 -i $AWG_IFACE -p \$p --dport 53 -j DNAT --to-destination "127.0.0.1:${MIHOMO_DNS_PORT}" 2>/dev/null || true
+        done
         [ -n "$AWG_S3" ] && /usr/bin/awg set $AWG_IFACE s3 "$AWG_S3" 2>/dev/null || true
         [ -n "$AWG_S4" ] && /usr/bin/awg set $AWG_IFACE s4 "$AWG_S4" 2>/dev/null || true
         [ -n "$AWG_I1" ] && /usr/bin/awg set $AWG_IFACE i1 "$AWG_I1" 2>/dev/null || true
@@ -893,8 +913,7 @@ sleep 3
 
 sysctl -p /etc/sysctl.conf >/dev/null 2>&1 || true
 apply_awg2_extra_params "$AWG_BIN" "$AWG_IFACE"
-ip link set up dev "$MIHOMO_TUN_IF" 2>/dev/null || true
-ip rule add iif "$AWG_IFACE" lookup "$PHONE_RT_TABLE" priority 50 2>/dev/null || true
+apply_phone_routing_and_dns
 sleep 2
 
 /etc/init.d/awg-ns start
@@ -909,6 +928,7 @@ if fetch_url "$UI_URL" /tmp/ui.tgz || \
     /etc/init.d/mihomo restart
     sleep 3
     apply_awg2_extra_params "$AWG_BIN" "$AWG_IFACE"
+    apply_phone_routing_and_dns
     /etc/init.d/awg-ns restart
 else
     rm -f /tmp/ui.tgz
