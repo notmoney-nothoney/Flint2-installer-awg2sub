@@ -1,21 +1,19 @@
 #!/bin/sh
 # =============================================================================
-# setup_native_awg.sh v9.8
+# setup_awg_sub.sh v9.10
 # AmneziaWG (netifd proto) + isolated ns_awg/veth for router profile +
 # native Mihomo, GL-MT6000 (OpenWrt 21.02)
 #
-# Особенности v9.8:
-#   - 'phone' ($AWG_CLI_CIDR, 10.66.0.2/32) работает через основной awg0
-#     (порт $WGS_PORT, table 200 -> utun -> Mihomo).
-#   - 'router' ($AWG_RTR_CIDR, 10.66.1.3/32, peer_9902 в UI и router.conf)
-#     работает через изолированный namespace ns_awg + veth (veth_awg_h <->
-#     veth_awg_n) + awg_ns (порт $AWG_NS_PORT) -> table 201 -> utun -> Mihomo,
-#     избегая конфликтов table local и fwmark-таблиц GL.iNet на одном роутере.
-#   - Отдельный сервис /etc/init.d/awg-ns поднимает ns_awg, veth и правила
-#     таблицы 201 / iptables / маршруты endpoint при загрузке и перезапуске.
-#   - Добавлен net.ipv4.conf.*.route_localnet=1 и net.ipv4.conf.all.route_localnet=1
-#     для DNAT DNS на 127.0.0.1:1053 (сохраняется в /etc/sysctl.conf).
-#   - Исправлен формат header[User-Agent] в config.yaml (список строк для Mihomo).
+# Особенности v9.10:
+#   - 'phone' (10.66.0.2/32) -> основной awg0 (51821/udp, table 200 -> utun -> Mihomo).
+#   - 'router' (10.66.1.3/32, peer_9902 в UI и router.conf) -> изолированный
+#     namespace ns_awg + veth (veth_awg_h <-> veth_awg_n) + awg_ns (51822/udp)
+#     -> table 201 -> utun -> Mihomo.
+#   - Скрипт НЕ поднимает wgclient3 сам; hotplug (/etc/hotplug.d/iface/51-awg-ns-wgclient)
+#     и /etc/init.d/awg-ns автоматически прописывают маршрут до endpoint в
+#     таблицу 100N для любого поднятого wgclientN (wgclient1, wgclient2, wgclient3...).
+#   - Защита от -EEXIST / r-awg_ns в sysfs при перезапусках awg-ns.
+#   - net.ipv4.conf.*.route_localnet=1 для DNAT DNS на 127.0.0.1:1053.
 #   - Чистая установка: не удаляет стоковые зоны и правила (в т.ч. docker).
 #   - Без проброса awg0 -> lan; весь трафик клиентов идёт в Mihomo (MATCH,PROXY).
 # =============================================================================
@@ -66,7 +64,6 @@ pause_step() {
 }
 
 ask_yes_no() {
-    # $1 = вопрос. Возврат 0 (yes) / 1 (no). В --auto по умолчанию всегда yes (0).
     [ "$AUTO_MODE" = "--auto" ] && return 0
     printf "%s [Y/n]: " "$1"
     read -r a
@@ -109,7 +106,6 @@ fetch_url() {
 }
 
 write_client_uci_and_conf() {
-    # $1=section_id $2=name $3=cidr $4=priv $5=srv_pub $6=endpoint_ip $7=endpoint_port $8=fprefix $9=wan_mode
     local sec_id="$1"
     local cname="$2"
     local ccidr="$3"
@@ -195,31 +191,20 @@ command -v awg >/dev/null 2>&1 || AWG_MISSING=1
 
 if [ "$AWG_MISSING" = "1" ]; then
     echo "  WARN: не все компоненты AmneziaWG установлены"
-    opkg list-installed 2>/dev/null | grep -q '^kmod-amneziawg ' || echo "        - kmod-amneziawg: MISSING"
-    opkg list-installed 2>/dev/null | grep -q '^amneziawg-tools ' || echo "        - amneziawg-tools: MISSING"
-    [ -f /lib/netifd/proto/amneziawg.sh ] || echo "        - /lib/netifd/proto/amneziawg.sh: MISSING"
-    command -v awg >/dev/null 2>&1 || echo "        - /usr/bin/awg: MISSING"
-
     if ask_yes_no "Установить AmneziaWG через amneziawg-install.sh?"; then
-        echo "  Installing AmneziaWG via community script..."
         INSTALL_URL="https://raw.githubusercontent.com/Slava-Shchipunov/awg-openwrt/refs/heads/master/amneziawg-install.sh"
+        fetch_url "$INSTALL_URL" /tmp/amneziawg-install.sh || true
         if [ "$AUTO_MODE" = "--auto" ]; then
-            if ! fetch_url "$INSTALL_URL" /tmp/amneziawg-install.sh || ! sh /tmp/amneziawg-install.sh < /dev/null; then
-                echo "  WARN: amneziawg-install.sh завершился с ошибкой — проверьте вручную"
-            fi
+            sh /tmp/amneziawg-install.sh < /dev/null || true
         else
-            if ! fetch_url "$INSTALL_URL" /tmp/amneziawg-install.sh || ! sh /tmp/amneziawg-install.sh; then
-                echo "  WARN: amneziawg-install.sh завершился с ошибкой — проверьте вручную"
-            fi
+            sh /tmp/amneziawg-install.sh || true
         fi
         rm -f /tmp/amneziawg-install.sh
-
-        opkg list-installed 2>/dev/null | grep -q '^kmod-amneziawg ' || { echo "ERROR: kmod-amneziawg так и не установился"; exit 1; }
-        command -v awg >/dev/null 2>&1 || { echo "ERROR: /usr/bin/awg так и не появился"; exit 1; }
+        opkg list-installed 2>/dev/null | grep -q '^kmod-amneziawg ' || { echo "ERROR: kmod-amneziawg не установился"; exit 1; }
+        command -v awg >/dev/null 2>&1 || { echo "ERROR: /usr/bin/awg не появился"; exit 1; }
         [ -f /lib/netifd/proto/amneziawg.sh ] || { echo "ERROR: proto amneziawg не появился"; exit 1; }
-        echo "  AmneziaWG установлен"
     else
-        echo "ERROR: AmneziaWG не установлен — установите вручную и перезапустите скрипт"
+        echo "ERROR: AmneziaWG не установлен"
         exit 1
     fi
 fi
@@ -251,22 +236,13 @@ echo "  LAN IP:   $LAN_IP"
 echo "  WAN iface:$WAN_IFACE"
 echo "  AWG srv:  $AWG_SRV_CIDR  (phone $AWG_CLI_CIDR, router ns $AWG_RTR_CIDR via $VETH_N_IP:$AWG_NS_PORT, MTU $AWG_MTU)"
 
-# --- Проверка и выбор порта для основного awg0 -------------------------------
 if port_busy "$WGS_PORT" && ip link show "$AWG_IFACE" >/dev/null 2>&1; then
-    echo "  port $WGS_PORT/udp занят, но обнаружен $AWG_IFACE — пробую освободить..."
     ifdown "$AWG_IFACE" 2>/dev/null || true
     ip link delete dev "$AWG_IFACE" 2>/dev/null || true
     sleep 2
 fi
 
 if port_busy "$WGS_PORT"; then
-    echo "  WARN: порт ${WGS_PORT}/udp занят:"
-    netstat -lnup 2>/dev/null | awk -v p="$WGS_PORT" '$1 ~ /^udp/ {split($4,a,":"); if (a[length(a)] == p) print "        " $0}'
-    if [ "$WGS_PORT_OVERRIDE" = "1" ]; then
-        echo "ERROR: WGS_PORT=$WGS_PORT задан явно и занят. Выберите другой."
-        exit 1
-    fi
-
     NEW_PORT=""
     for p in $WGS_PORT_CANDIDATES; do
         [ "$p" = "$WGS_PORT" ] && continue
@@ -275,25 +251,15 @@ if port_busy "$WGS_PORT"; then
             break
         fi
     done
-
-    if [ -z "$NEW_PORT" ]; then
-        echo "ERROR: все кандидаты заняты ($WGS_PORT_CANDIDATES). Освободите один вручную."
-        exit 1
-    fi
-
+    [ -z "$NEW_PORT" ] && { echo "ERROR: все кандидаты заняты ($WGS_PORT_CANDIDATES)"; exit 1; }
     if [ "$AUTO_MODE" = "--auto" ]; then
         WGS_PORT="$NEW_PORT"
-        echo "  auto: выбран свободный порт ${WGS_PORT}/udp"
     else
-        echo "  Свободные кандидаты: $WGS_PORT_CANDIDATES"
         printf "  Введите порт [%s]: " "$NEW_PORT"
         read -r USER_PORT
         [ -n "$USER_PORT" ] && NEW_PORT="$USER_PORT"
-        if port_busy "$NEW_PORT"; then
-            echo "ERROR: порт $NEW_PORT тоже занят"; exit 1
-        fi
+        port_busy "$NEW_PORT" && { echo "ERROR: порт $NEW_PORT занят"; exit 1; }
         WGS_PORT="$NEW_PORT"
-        echo "  выбран порт ${WGS_PORT}/udp"
     fi
 fi
 echo "  port:     ${WGS_PORT}/udp free (awg0), ${AWG_NS_PORT}/udp (ns_awg)"
@@ -413,7 +379,6 @@ if ! "$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | grep -qF "$AWG_CLI_IP"; then
 fi
 ACTUAL_PORT=$("$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | awk '/listening port:/{print $3}')
 if [ -n "$ACTUAL_PORT" ] && [ "$ACTUAL_PORT" != "$WGS_PORT" ]; then
-    echo "  WARN: awg0 слушает на $ACTUAL_PORT, ожидался $WGS_PORT"
     WGS_PORT="$ACTUAL_PORT"
 fi
 echo "  $AWG_IFACE: UP (peer AllowedIPs $AWG_CLI_CIDR, port $WGS_PORT)"
@@ -561,7 +526,38 @@ case "$ACTION" in
 esac
 HOTPLUG
 chmod +x /etc/hotplug.d/iface/50-awg0-rule
-echo "  hotplug:  /etc/hotplug.d/iface/50-awg0-rule"
+
+# Автопрописка маршрута до endpoint ns_awg в таблицу 100N при подъёме любого wgclientN
+cat > /etc/hotplug.d/iface/51-awg-ns-wgclient << 'HOTPLUG_WGC'
+#!/bin/sh
+case "$INTERFACE" in
+    wgclient[0-9]*) ;;
+    *) exit 0 ;;
+esac
+
+ENV_FILE="/etc/amnezia/ns_awg.env"
+[ -f "$ENV_FILE" ] || exit 0
+. "$ENV_FILE"
+
+IDX=$(printf '%s\n' "$INTERFACE" | sed 's/^wgclient//')
+case "$IDX" in
+    ''|*[!0-9]*) exit 0 ;;
+esac
+TBL=$((1000 + IDX))
+
+case "$ACTION" in
+    ifup)
+        if ip link show "$VETH_HOST" >/dev/null 2>&1; then
+            ip route replace "${VETH_N_IP}/32" dev "$VETH_HOST" table "$TBL" 2>/dev/null || true
+        fi
+        ;;
+    ifdown)
+        ip route del "${VETH_N_IP}/32" dev "$VETH_HOST" table "$TBL" 2>/dev/null || true
+        ;;
+esac
+HOTPLUG_WGC
+chmod +x /etc/hotplug.d/iface/51-awg-ns-wgclient
+echo "  hotplug:  /etc/hotplug.d/iface/50-awg0-rule & 51-awg-ns-wgclient"
 
 # =============================================================================
 echo "[8/12] Routing, firewall & ns_awg service (clean add, preserving stock & docker rules)..."
@@ -593,7 +589,6 @@ uci set network.awg_mihomo_rt_utun.table='200'
 
 uci commit network
 
-# Удаляем только собственные секции с префиксом awg_mihomo_ (стоковые зоны и docker не трогаем)
 for sec in $(uci show firewall 2>/dev/null | sed -n "s/^firewall\.\(awg_mihomo_[^=]*\)=.*/\1/p" | sort -u); do
     uci -q delete "firewall.$sec"
 done
@@ -653,7 +648,6 @@ uci set firewall.awg_mihomo_allow_wan.enabled='1'
 
 uci commit firewall
 
-# Сервис /etc/init.d/awg-ns для изолированного ns_awg + veth + table 201 -> utun
 cat > /etc/init.d/awg-ns << 'AWGNS'
 #!/bin/sh /etc/rc.common
 START=98
@@ -662,14 +656,41 @@ STOP=10
 ENV_FILE="/etc/amnezia/ns_awg.env"
 AWG_BIN="/usr/bin/awg"
 
+create_ns_awg_if() {
+    local try=1
+    while [ "$try" -le 3 ]; do
+        ip netns exec "$NS_NAME" ip link del dev "$AWG_NS_IF" 2>/dev/null || true
+        sleep 1
+        if ip netns exec "$NS_NAME" ip link add dev "$AWG_NS_IF" type amneziawg 2>/dev/null; then
+            return 0
+        fi
+        try=$((try + 1))
+        sleep 1
+    done
+    return 1
+}
+
+sync_wgclient_routes() {
+    for iface in $(ip -o link show 2>/dev/null | awk -F': ' '/wgclient[0-9]+/{print $2}' | cut -d'@' -f1); do
+        idx=$(printf '%s\n' "$iface" | sed 's/^wgclient//')
+        case "$idx" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        tbl=$((1000 + idx))
+        ip route replace "${VETH_N_IP}/32" dev "$VETH_HOST" table "$tbl" 2>/dev/null || true
+    done
+}
+
 apply_ns_and_host() {
     [ -f "$ENV_FILE" ] || return 0
     . "$ENV_FILE"
     modprobe veth 2>/dev/null || true
     modprobe amneziawg 2>/dev/null || true
 
+    ip netns exec "$NS_NAME" ip link del dev "$AWG_NS_IF" 2>/dev/null || true
     ip netns del "$NS_NAME" 2>/dev/null || true
     ip link del dev "$VETH_HOST" 2>/dev/null || true
+    sleep 1
 
     ip netns add "$NS_NAME"
     ip link add "$VETH_HOST" type veth peer name "$VETH_NS"
@@ -684,10 +705,11 @@ apply_ns_and_host() {
     ip netns exec "$NS_NAME" sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
     ip netns exec "$NS_NAME" sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
 
+    create_ns_awg_if || return 1
+
     printf '%s\n' "$NS_SRV_PRIV" > /tmp/ns_srv.key
     chmod 600 /tmp/ns_srv.key
 
-    ip netns exec "$NS_NAME" ip link add dev "$AWG_NS_IF" type amneziawg
     ip netns exec "$NS_NAME" "$AWG_BIN" set "$AWG_NS_IF" \
         private-key /tmp/ns_srv.key \
         listen-port "$AWG_NS_PORT" \
@@ -731,12 +753,13 @@ apply_ns_and_host() {
     ip route replace default dev utun table 201 2>/dev/null || true
     ip route replace 10.66.10.0/30 dev "$VETH_HOST" table 201 2>/dev/null || true
     ip route replace "${VETH_N_IP}/32" dev "$VETH_HOST" 2>/dev/null || true
-    ip route replace "${VETH_N_IP}/32" dev "$VETH_HOST" table 1003 2>/dev/null || true
 
     ip rule del iif "$VETH_HOST" to "${VETH_H_IP}/32" lookup main priority 54 2>/dev/null || true
     ip rule del iif "$VETH_HOST" lookup 201 priority 55 2>/dev/null || true
     ip rule add iif "$VETH_HOST" to "${VETH_H_IP}/32" lookup main priority 54 2>/dev/null || true
     ip rule add iif "$VETH_HOST" lookup 201 priority 55 2>/dev/null || true
+
+    sync_wgclient_routes
 }
 
 cleanup_ns_and_host() {
@@ -745,7 +768,11 @@ cleanup_ns_and_host() {
     ip rule del iif "$VETH_HOST" to "${VETH_H_IP}/32" lookup main priority 54 2>/dev/null || true
     ip rule del iif "$VETH_HOST" lookup 201 priority 55 2>/dev/null || true
     ip route flush table 201 2>/dev/null || true
-    ip route del "${VETH_N_IP}/32" dev "$VETH_HOST" table 1003 2>/dev/null || true
+    for iface in $(ip -o link show 2>/dev/null | awk -F': ' '/wgclient[0-9]+/{print $2}' | cut -d'@' -f1); do
+        idx=$(printf '%s\n' "$iface" | sed 's/^wgclient//')
+        case "$idx" in ''|*[!0-9]*) continue ;; esac
+        ip route del "${VETH_N_IP}/32" dev "$VETH_HOST" table $((1000 + idx)) 2>/dev/null || true
+    done
     ip route del "${VETH_N_IP}/32" dev "$VETH_HOST" 2>/dev/null || true
     for proto in udp tcp; do
         iptables -t nat -D PREROUTING -i "$VETH_HOST" -p "$proto" --dport 53 -j DNAT --to-destination 127.0.0.1:1053 2>/dev/null || true
@@ -753,6 +780,8 @@ cleanup_ns_and_host() {
     iptables -t nat -D POSTROUTING -s 10.66.10.0/30 -j MASQUERADE 2>/dev/null || true
     iptables -D FORWARD -i "$VETH_HOST" -j ACCEPT 2>/dev/null || true
     iptables -D FORWARD -o "$VETH_HOST" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+    ip netns exec "$NS_NAME" ip link del dev "$AWG_NS_IF" 2>/dev/null || true
+    sleep 1
     ip netns del "$NS_NAME" 2>/dev/null || true
     ip link del dev "$VETH_HOST" 2>/dev/null || true
 }
@@ -824,7 +853,7 @@ if fetch_url "$UI_URL" /tmp/ui.tgz || \
     tar -xzf /tmp/ui.tgz -C "$MIHOMO_DIR/ui" && rm -f /tmp/ui.tgz
     /etc/init.d/mihomo restart
     sleep 3
-    /etc/init.d/awg-ns start
+    /etc/init.d/awg-ns restart
     echo "  WebUI: http://${LAN_IP}:9090/ui/?hostname=${LAN_IP}&port=9090"
 else
     rm -f /tmp/ui.tgz; echo "  WebUI: FAILED to download"
@@ -835,7 +864,7 @@ echo "[11/12] Persistence & optional console QR..."
 # =============================================================================
 touch /etc/sysupgrade.conf
 sed -i '\#^/etc/init.d/amneziawg$#d' /etc/sysupgrade.conf
-for item in /etc/mihomo /etc/amnezia /etc/sysctl.conf /etc/init.d/mihomo /etc/init.d/awg-ns /etc/hotplug.d/iface/50-awg0-rule; do
+for item in /etc/mihomo /etc/amnezia /etc/sysctl.conf /etc/init.d/mihomo /etc/init.d/awg-ns /etc/hotplug.d/iface/50-awg0-rule /etc/hotplug.d/iface/51-awg-ns-wgclient; do
     grep -qxF "$item" /etc/sysupgrade.conf 2>/dev/null || echo "$item" >> /etc/sysupgrade.conf
 done
 echo "  sysupgrade.conf updated"
@@ -887,7 +916,7 @@ echo "  proxy IP:       $PROXY_IP"
 
 echo ""
 echo "============================================================"
-echo "  SETUP COMPLETE (v9.8)"
+echo "  SETUP COMPLETE (v9.10)"
 echo "============================================================"
 echo "  WebUI:          http://${LAN_IP}:9090/ui/?hostname=${LAN_IP}&port=9090"
 echo "  Proxy test:     curl -x http://127.0.0.1:7890 https://api.ipify.org"
