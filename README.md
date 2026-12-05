@@ -66,13 +66,33 @@ VPN → WireGuard Client → группа "AWG2SUB" → профили "phone" �
 
 ### Забрать конфиги руками
 
-Клиент в локальной сети / Клиент снаружи
+Клиент в локальной сети / клиент снаружи / роутер:
 
 ```sh
 cat /etc/amnezia/phone.conf
 ```
+
 ```sh
 cat /etc/amnezia/phone-wan.conf
+```
+
+```sh
+cat /etc/amnezia/router.conf
+```
+
+### Сгенерировать QR-код для телефона
+
+Для локальной сети (`phone.conf`):
+
+```sh
+command -v qrencode >/dev/null 2>&1 || opkg install qrencode
+qrencode -t ANSIUTF8 -m 1 < /etc/amnezia/phone.conf
+```
+
+Для подключения снаружи (`phone-wan.conf`):
+
+```sh
+qrencode -t ANSIUTF8 -m 1 < /etc/amnezia/phone-wan.conf
 ```
 
 ## Удаление
