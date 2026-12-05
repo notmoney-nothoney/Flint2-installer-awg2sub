@@ -1,6 +1,6 @@
 # Flint2 AWG2SUB + Mihomo
 
-Нативный сервер AmneziaWG (`awg2sub`) + изолированный namespace (`ns_awg2sub` / `veth`) для клиентского профиля роутера + Mihomo (`Clash.Meta`) для GL.iNet Flint 2 (`GL-MT6000`).
+Скрипт устанавливает (рядом со штатным Glinet) Нативный сервер AmneziaWG (`awg2sub`) + Mihomo (`Clash.Meta`) для GL.iNet Flint 2 (`GL-MT6000`).
 
 Без Docker. Не конфликтует со штатным `wgserver` и существующими профилями/зонами GL.iNet.
 
@@ -8,8 +8,7 @@
 
 ## Требования
 
-- GL.iNet Flint 2 (`GL-MT6000`) или другая модель на OpenWrt 21.02+ / `arm64`
-- Пакеты `kmod-amneziawg`, `amneziawg-tools`, `/lib/netifd/proto/amneziawg.sh` *(скрипт поставит сам, если их нет)*
+- GL.iNet Flint 2 (`GL-MT6000`). Проверенно: Stable 4.11.3 (OpenWrt 21.02-SNAPSHOT r15812+1103-46b6ee7ffc)
 - Ссылка на подписку в формате Clash / Mihomo
 - Резервная копия: **GL.iNet UI → System → Backup / Flash Firmware → Generate archive**
 
@@ -83,8 +82,6 @@ VPN → WireGuard Client → группа "AWG2SUB" → профили "phone" �
 ```sh
 cat /etc/amnezia/phone.conf
 ```
-
-Импортируйте в приложение **AmneziaWG** (не стандартный WireGuard).
 
 ### Подключение снаружи
 
@@ -171,18 +168,6 @@ sh /root/uninstall_awg_sub.sh
 Скрипт удаляет созданные интерфейсы, namespace/`veth`, правила/таблицы маршрутизации, службы (`mihomo`, `awg-ns`), hotplug-скрипты, записи UCI/sysctl/sysupgrade.conf, каталоги `/etc/amnezia` и `/etc/mihomo` (вместе с конфигами и WebUI), а также бинарник `/usr/bin/mihomo`.
 
 Не трогает: штатный `wgserver`, LAN, DHCP, DNS, Docker, стоковые зоны/правила файрвола и ваши другие профили VPN.
-
----
-
-## Если что-то упало
-
-| Симптом | Что делать |
-|---|---|
-| `peer 10.66.0.2 not registered` | Проверьте `/lib/netifd/proto/amneziawg.sh`, выполните `modprobe amneziawg` и посмотрите `logread \| grep netifd \| tail` |
-| `kmod-amneziawg not installed` | Установите через `amneziawg-install.sh` или запустите `setup_awg_sub.sh` и подтвердите установку |
-| `handshake: 0` | Убедитесь, что в домашней Wi-Fi используется `phone.conf` (а при внешнем подключении — `phone-wan.conf` с актуальным Endpoint) |
-| `proxy IP: TIMEOUT` | Проверьте `logread \| grep -i mihomo \| tail -n 20` и дождитесь обновления подписки/health-check (30–60 сек) |
-| Сбой при пересоздании `awg_ns` | Перезапустите `/etc/init.d/awg-ns restart` — в сервисе учтена задержка освобождения `r-<iface>` в `sysfs` |
 
 ---
 
