@@ -1,7 +1,7 @@
 #!/bin/sh
 # =============================================================================
-# setup_awg_sub.sh v9.16
-# AmneziaWG (netifd proto, dedicated iface 'awg2sub') + isolated ns/veth
+# setup_awg_sub.sh v9.17
+# AmneziaWG 2.0 (netifd proto, dedicated iface 'awg2sub') + isolated ns/veth
 # for router profile + native Mihomo (customizable tun/ports/tables),
 # GL-MT6000 (OpenWrt 21.02)
 # =============================================================================
@@ -46,9 +46,19 @@ WGS_PORT="${WGS_PORT:-51821}"
 WGS_PORT_OVERRIDE="${WGS_PORT_OVERRIDE:-0}"
 WGS_PORT_CANDIDATES="51821 51830 51840 51850 51900 51910"
 
-AWG_JC=3; AWG_JMIN=50; AWG_JMAX=1000
-AWG_S1=75; AWG_S2=75
-AWG_H1=1234567891; AWG_H2=1234567892; AWG_H3=1234567893; AWG_H4=1234567894
+# --- Параметры обфускации AmneziaWG 2.0 -------------------------------------
+AWG_JC="${AWG_JC:-8}"
+AWG_JMIN="${AWG_JMIN:-200}"
+AWG_JMAX="${AWG_JMAX:-800}"
+AWG_S1="${AWG_S1:-85}"
+AWG_S2="${AWG_S2:-120}"
+AWG_S3="${AWG_S3:-60}"
+AWG_S4="${AWG_S4:-16}"
+AWG_H1="${AWG_H1:-100000000-100010000}"
+AWG_H2="${AWG_H2:-600000000-600010000}"
+AWG_H3="${AWG_H3:-1100000000-1100010000}"
+AWG_H4="${AWG_H4:-1600000000-1600010000}"
+AWG_I1="${AWG_I1:-<r 2><b 0xf04507f6a9061838e35985a72bbf70879238226ebaeca22478c0d5710fa6><rc 60><b 0x15c629f187a1097f914f3291c54fa646b2203719f7685184cf99f3a6abbd>}"
 
 [ -z "$SUB_URL" ] && { echo "Usage: sh $0 \"<SUB_URL>\" [--auto]"; exit 1; }
 
@@ -160,12 +170,16 @@ write_client_uci_and_conf() {
     uci set "wireguard.$sec_id.jmax=$AWG_JMAX"
     uci set "wireguard.$sec_id.s1=$AWG_S1"
     uci set "wireguard.$sec_id.s2=$AWG_S2"
+    uci set "wireguard.$sec_id.s3=$AWG_S3"
+    uci set "wireguard.$sec_id.s4=$AWG_S4"
     uci set "wireguard.$sec_id.h1=$AWG_H1"
     uci set "wireguard.$sec_id.h2=$AWG_H2"
     uci set "wireguard.$sec_id.h3=$AWG_H3"
     uci set "wireguard.$sec_id.h4=$AWG_H4"
+    [ -n "$AWG_I1" ] && uci set "wireguard.$sec_id.i1=$AWG_I1"
 
-    cat > "$AWG_DIR/${fprefix}.conf" << CLIENT_CONF
+    {
+        cat << CLIENT_CONF
 [Interface]
 Address = $ccidr
 PrivateKey = $cpriv
@@ -176,17 +190,23 @@ Jmin = $AWG_JMIN
 Jmax = $AWG_JMAX
 S1 = $AWG_S1
 S2 = $AWG_S2
+S3 = $AWG_S3
+S4 = $AWG_S4
 H1 = $AWG_H1
 H2 = $AWG_H2
 H3 = $AWG_H3
 H4 = $AWG_H4
+CLIENT_CONF
+        [ -n "$AWG_I1" ] && printf 'I1 = %s\n' "$AWG_I1"
+        cat << CLIENT_PEER
 
 [Peer]
 AllowedIPs = 0.0.0.0/0
 Endpoint = ${ep_ip}:${ep_port}
 PersistentKeepalive = 25
 PublicKey = $spub
-CLIENT_CONF
+CLIENT_PEER
+    } > "$AWG_DIR/${fprefix}.conf"
     chmod 600 "$AWG_DIR/${fprefix}.conf"
 
     if [ "$wan_mode" = "1" ]; then
@@ -283,7 +303,8 @@ NS_SRV_PUB=$(printf '%s\n' "$NS_SRV_PRIV" | timeout 10 "$AWG_BIN" pubkey)
 RTR_PRIV=$(timeout 10 "$AWG_BIN" genkey)
 RTR_PUB=$(printf '%s\n' "$RTR_PRIV" | timeout 10 "$AWG_BIN" pubkey)
 
-cat > "$AWG_DIR/${AWG_IFACE}.conf" << EOF
+{
+    cat << EOF
 [Interface]
 PrivateKey = $SRV_PRIV
 Address = $AWG_SRV_CIDR
@@ -294,16 +315,22 @@ Jmin = $AWG_JMIN
 Jmax = $AWG_JMAX
 S1 = $AWG_S1
 S2 = $AWG_S2
+S3 = $AWG_S3
+S4 = $AWG_S4
 H1 = $AWG_H1
 H2 = $AWG_H2
 H3 = $AWG_H3
 H4 = $AWG_H4
+EOF
+    [ -n "$AWG_I1" ] && printf 'I1 = %s\n' "$AWG_I1"
+    cat << EOF
 
 [Peer]
 PublicKey = $CLI_PUB
 AllowedIPs = $AWG_CLI_CIDR
 PersistentKeepalive = 25
 EOF
+} > "$AWG_DIR/${AWG_IFACE}.conf"
 chmod 600 "$AWG_DIR/${AWG_IFACE}.conf"
 
 cat > "$AWG_DIR/ns_awg.env" << NSENV
@@ -324,10 +351,13 @@ AWG_JMIN="$AWG_JMIN"
 AWG_JMAX="$AWG_JMAX"
 AWG_S1="$AWG_S1"
 AWG_S2="$AWG_S2"
+AWG_S3="$AWG_S3"
+AWG_S4="$AWG_S4"
 AWG_H1="$AWG_H1"
 AWG_H2="$AWG_H2"
 AWG_H3="$AWG_H3"
 AWG_H4="$AWG_H4"
+AWG_I1="$AWG_I1"
 NS_SRV_PRIV="$NS_SRV_PRIV"
 RTR_PUB="$RTR_PUB"
 MIHOMO_TUN_IF="$MIHOMO_TUN_IF"
@@ -355,10 +385,13 @@ uci set "network.${AWG_IFACE}.awg_jmin=$AWG_JMIN"
 uci set "network.${AWG_IFACE}.awg_jmax=$AWG_JMAX"
 uci set "network.${AWG_IFACE}.awg_s1=$AWG_S1"
 uci set "network.${AWG_IFACE}.awg_s2=$AWG_S2"
+uci set "network.${AWG_IFACE}.awg_s3=$AWG_S3"
+uci set "network.${AWG_IFACE}.awg_s4=$AWG_S4"
 uci set "network.${AWG_IFACE}.awg_h1=$AWG_H1"
 uci set "network.${AWG_IFACE}.awg_h2=$AWG_H2"
 uci set "network.${AWG_IFACE}.awg_h3=$AWG_H3"
 uci set "network.${AWG_IFACE}.awg_h4=$AWG_H4"
+[ -n "$AWG_I1" ] && uci set "network.${AWG_IFACE}.awg_i1=$AWG_I1"
 
 uci set "network.${AWG_IFACE}_client=amneziawg_${AWG_IFACE}"
 uci set "network.${AWG_IFACE}_client.public_key=$CLI_PUB"
@@ -686,9 +719,13 @@ apply_ns_and_host() {
         private-key /tmp/ns_srv.key \
         listen-port "$AWG_NS_PORT" \
         jc "$AWG_JC" jmin "$AWG_JMIN" jmax "$AWG_JMAX" \
-        s1 "$AWG_S1" s2 "$AWG_S2" \
+        s1 "$AWG_S1" s2 "$AWG_S2" s3 "$AWG_S3" s4 "$AWG_S4" \
         h1 "$AWG_H1" h2 "$AWG_H2" h3 "$AWG_H3" h4 "$AWG_H4" \
         peer "$RTR_PUB" allowed-ips "$AWG_RTR_CIDR" persistent-keepalive 25
+
+    if [ -n "$AWG_I1" ]; then
+        ip netns exec "$NS_NAME" "$AWG_BIN" set "$AWG_NS_IF" i1 "$AWG_I1" 2>/dev/null || true
+    fi
 
     rm -f /tmp/ns_srv.key
 
@@ -836,7 +873,7 @@ echo "[12/12] Self-check..."
 PROXY_IP=$(timeout 15 curl -x "http://127.0.0.1:${MIHOMO_MIXED_PORT}" -4 -s https://api.ipify.org 2>/dev/null || echo "TIMEOUT")
 
 echo "=== Self-check ==="
-echo "  $AWG_IFACE:    $(ip link show "$AWG_IFACE" 2>/dev/null | grep -q UP && echo UP || echo DOWN) (${WGS_PORT}/udp, phone $AWG_CLI_CIDR, tbl $PHONE_RT_TABLE)"
+echo "  $AWG_IFACE:    $(ip link show "$AWG_IFACE" 2>/dev/null | grep -q UP && echo UP || echo DOWN) (${WGS_PORT}/udp, phone $AWG_CLI_CIDR, tbl $PHONE_RT_TABLE, AWG 2.0)"
 echo "  ns/veth:    $(ip link show "$VETH_HOST" 2>/dev/null | grep -q UP && echo UP || echo DOWN) / $(ip netns exec "$NS_NAME" ip link show "$AWG_NS_IF" 2>/dev/null | grep -q UP && echo UP || echo DOWN) (${AWG_NS_PORT}/udp, router $AWG_RTR_CIDR, tbl $NS_RT_TABLE)"
 echo "  mihomo/tun: $(pgrep -f '/usr/bin/mihomo' >/dev/null && echo RUNNING || echo DOWN) / $(ip link show "$MIHOMO_TUN_IF" 2>/dev/null | grep -q UP && echo UP || echo DOWN)"
 echo "  proxy IP:   $PROXY_IP"
