@@ -1,10 +1,10 @@
 #!/bin/sh
 # =============================================================================
 # uninstall_awg_sub.sh
-# Full removal of everything installed by setup_awg_sub.sh (awg2sub / awg0,
-# ns/veth, mihomo + configs/UI/binary, rules, routes, firewall, sysctl,
-# hotplug, init.d, sysupgrade.conf) while preserving stock firewall/docker rules
-# and existing VPN profiles in /etc/config/wireguard.
+# Removes AmneziaWG interfaces, isolated network namespaces, Mihomo service/
+# binary/configs, policy routing rules, firewall/iptables entries, hotplug
+# hooks, and sysctl/sysupgrade entries created by setup_awg_sub.sh while
+# preserving stock firewall/Docker rules and unrelated VPN profiles.
 # =============================================================================
 
 AWG_IFACE="${AWG_IFACE:-awg2sub}"
@@ -21,6 +21,7 @@ VETH_H_IP="${VETH_H_IP:-10.66.10.1}"
 VETH_N_IP="${VETH_N_IP:-10.66.10.2}"
 AWG_DIR="/etc/amnezia"
 
+# Stop running services and tear down namespaces, veth pairs, and TUN devices
 echo "[1/7] Stopping services & cleaning ns/veth/tun..."
 if [ -x /etc/init.d/awg-ns ]; then
     /etc/init.d/awg-ns stop 2>/dev/null || true
@@ -55,6 +56,7 @@ for tun in "$MIHOMO_TUN_IF" "utun"; do
     ip link del dev "$tun" 2>/dev/null || true
 done
 
+# Delete policy routing rules, custom routing tables, and return routes
 echo "[2/7] Removing policy rules & routing tables..."
 for ifc in "$AWG_IFACE" "awg0"; do
     while ip rule del iif "$ifc" lookup "$PHONE_RT_TABLE" priority 50 2>/dev/null; do :; done
@@ -84,7 +86,15 @@ done
 ip route del "${VETH_N_IP}/32" dev "$VETH_HOST" 2>/dev/null || true
 ip route del "10.66.10.2/32" dev "veth_awg_h" 2>/dev/null || true
 
-echo "[3/7] Removing runtime iptables rules for veth..."
+# Remove runtime NAT, DNS redirect, and forwarding rules added for AWG and veth
+echo "[3/7] Removing runtime iptables rules for AWG & veth..."
+for ifc in "$AWG_IFACE" "awg0"; do
+    for proto in udp tcp; do
+        while iptables -w -t nat -D PREROUTING -i "$ifc" -p "$proto" --dport 53 -j DNAT --to-destination "127.0.0.1:${MIHOMO_DNS_PORT}" 2>/dev/null; do :; done
+        while iptables -w -t nat -D PREROUTING -i "$ifc" -p "$proto" --dport 53 -j DNAT --to-destination "127.0.0.1:1053" 2>/dev/null; do :; done
+    done
+done
+
 for vh in "$VETH_HOST" "veth_awg_h"; do
     for proto in udp tcp; do
         while iptables -w -t nat -D PREROUTING -i "$vh" -p "$proto" --dport 53 -j DNAT --to-destination "127.0.0.1:${MIHOMO_DNS_PORT}" 2>/dev/null; do :; done
@@ -95,11 +105,13 @@ for vh in "$VETH_HOST" "veth_awg_h"; do
     while iptables -w -D FORWARD -o "$vh" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
 done
 
+# Remove interface hotplug handlers installed by the setup script
 echo "[4/7] Removing hotplug scripts..."
 rm -f "/etc/hotplug.d/iface/50-${AWG_IFACE}-rule" \
       /etc/hotplug.d/iface/50-awg0-rule \
       /etc/hotplug.d/iface/51-awg-ns-wgclient
 
+# Clean UCI network interfaces/routes, firewall sections, and script-managed WireGuard entries
 echo "[5/7] Cleaning UCI (network, firewall, wireguard AWG2SUB/peer_9901/peer_9902)..."
 for ifc in "$AWG_IFACE" "awg0"; do
     ifdown "$ifc" 2>/dev/null || true
@@ -131,6 +143,7 @@ if [ -f /etc/config/wireguard ]; then
     uci commit wireguard 2>/dev/null || true
 fi
 
+# Strip managed sysctl block and backup paths from sysupgrade persistence list
 echo "[6/7] Cleaning /etc/sysctl.conf & /etc/sysupgrade.conf..."
 if [ -f /etc/sysctl.conf ]; then
     sed -i '/# BEGIN MIHOMO_SYSCTL/,/# END MIHOMO_SYSCTL/d' /etc/sysctl.conf
@@ -153,6 +166,7 @@ if [ -f /etc/sysupgrade.conf ]; then
     done
 fi
 
+# Delete directories, binary, and temporary files, then reload network and firewall
 echo "[7/7] Removing Mihomo, AWG configs & temp files, reloading network/firewall..."
 rm -rf "$MIHOMO_DIR" /etc/mihomo "$AWG_DIR" \
        /tmp/ns_srv.key /tmp/test_ns_awg.sh /tmp/firewall.bak /tmp/wireguard.bak /tmp/ui.tgz /tmp/mihomo.gz
