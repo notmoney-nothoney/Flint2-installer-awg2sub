@@ -1,41 +1,51 @@
+Вот обновлённый `setup_awg_sub.sh` с **общими, понятными инженерными комментариями на английском** (описывающими назначение блоков, переменных, функций и сетевых компонентов без привязки к текущим правкам), исходным шаблоном `config.yaml` в блоке `[6/12]`, единым `$AWG_MTU`, увеличенными сокетными буферами в `sysctl` и доработанным блоком `[10/12] WebUI`:
+
+```sh
 #!/bin/sh
 # =============================================================================
 # setup_awg_sub.sh
-# AmneziaWG 2.0 on main iface ('awg2sub' -> phone / phone-wan) +
-# simplified AWG on isolated ns/veth ('a2s_ns' -> router) + native Mihomo,
-# GL-MT6000 (OpenWrt 21.02)
+# Deploys AmneziaWG 2.0 on the main interface ('awg2sub' for phone / phone-wan),
+# simplified AWG inside an isolated network namespace ('a2s_ns' for router),
+# and Mihomo TUN/DNS/proxy routing on GL-MT6000 (OpenWrt 21.02).
 # =============================================================================
 
 SUB_URL="$1"
 AUTO_MODE="$2"
 
+# Enable non-interactive mode when requested via CLI argument
 case "$AUTO_MODE" in
     --auto|-auto|auto) IS_AUTO=1 ;;
     *) IS_AUTO=0 ;;
 esac
 
+# Primary AmneziaWG 2.0 interface serving mobile/WAN client profiles
 AWG_IFACE="${AWG_IFACE:-awg2sub}"
 
+# Isolated network namespace and veth pair for router-side AWG traffic
 NS_NAME="${NS_NAME:-ns_awg2sub}"
 VETH_HOST="${VETH_HOST:-veth_a2s_h}"
 VETH_NS="${VETH_NS:-veth_a2s_n}"
 AWG_NS_IF="${AWG_NS_IF:-a2s_ns}"
 AWG_NS_PORT="${AWG_NS_PORT:-51822}"
 
+# Mihomo TUN device, working directory, and local listeners
 MIHOMO_TUN_IF="${MIHOMO_TUN_IF:-a2s_tun}"
 MIHOMO_DIR="${MIHOMO_DIR:-/etc/mihomo}"
 MIHOMO_MIXED_PORT="${MIHOMO_MIXED_PORT:-7890}"
 MIHOMO_API_PORT="${MIHOMO_API_PORT:-9090}"
 MIHOMO_DNS_PORT="${MIHOMO_DNS_PORT:-1053}"
 
+# Policy routing table IDs for phone and namespace traffic
 PHONE_RT_TABLE="${PHONE_RT_TABLE:-200}"
 NS_RT_TABLE="${NS_RT_TABLE:-201}"
 
+# Point-to-point addressing for main AWG interface and client peer
 AWG_SRV_IP="${AWG_SRV_IP:-10.66.0.1}"
 AWG_CLI_IP="${AWG_CLI_IP:-10.66.0.2}"
 AWG_SRV_CIDR="${AWG_SRV_CIDR:-${AWG_SRV_IP}/32}"
 AWG_CLI_CIDR="${AWG_CLI_CIDR:-${AWG_CLI_IP}/32}"
 
+# Addressing across veth link and namespace AWG peer
 VETH_H_IP="${VETH_H_IP:-10.66.10.1}"
 VETH_N_IP="${VETH_N_IP:-10.66.10.2}"
 NS_SRV_IP="${NS_SRV_IP:-10.66.1.1}"
@@ -43,6 +53,7 @@ AWG_RTR_IP="${AWG_RTR_IP:-10.66.1.3}"
 NS_SRV_CIDR="${NS_SRV_CIDR:-${NS_SRV_IP}/32}"
 AWG_RTR_CIDR="${AWG_RTR_CIDR:-${AWG_RTR_IP}/32}"
 
+# Shared MTU and DNS server used across tunnel interfaces and generated profiles
 AWG_MTU="${AWG_MTU:-1340}"
 AWG_DNS="${AWG_DNS:-1.1.1.1}"
 
@@ -51,7 +62,7 @@ WGS_PORT="${WGS_PORT:-51821}"
 WGS_PORT_OVERRIDE="${WGS_PORT_OVERRIDE:-0}"
 WGS_PORT_CANDIDATES="51821 51830 51840 51850 51900 51910"
 
-# --- AmneziaWG 2.0 для основного интерфейса и phone / phone-wan -----------
+# --- AmneziaWG 2.0 obfuscation parameters for main iface and phone profiles ---
 AWG_JC="${AWG_JC:-8}"
 AWG_JMIN="${AWG_JMIN:-200}"
 AWG_JMAX="${AWG_JMAX:-800}"
@@ -65,7 +76,7 @@ AWG_H3="${AWG_H3:-1100000000-1100010000}"
 AWG_H4="${AWG_H4:-1600000000-1600010000}"
 AWG_I1="${AWG_I1:-<r 2><b 0xf04507f6a9061838e35985a72bbf70879238226ebaeca22478c0d5710fa6><rc 60><b 0x15c629f187a1097f914f3291c54fa646b2203719f7685184cf99f3a6abbd>}"
 
-# --- Упрощённые параметры для ns/veth и router ------------------------------
+# --- Simplified AWG parameters for namespace and router peer ---
 AWG_NS_JC="${AWG_NS_JC:-3}"
 AWG_NS_JMIN="${AWG_NS_JMIN:-50}"
 AWG_NS_JMAX="${AWG_NS_JMAX:-1000}"
@@ -81,6 +92,7 @@ AWG_NS_I1="${AWG_NS_I1:-}"
 
 [ -z "$SUB_URL" ] && { echo "Usage: sh $0 \"<SUB_URL>\" [--auto]"; exit 1; }
 
+# Validate Linux interface name length limit (IFNAMSIZ - 1 = 15 characters)
 check_ifname_len() {
     local name="$1"
     local len
@@ -97,19 +109,22 @@ check_ifname_len "$VETH_NS"
 check_ifname_len "$AWG_NS_IF"
 check_ifname_len "$MIHOMO_TUN_IF"
 
+# Prompt before continuing unless running in automated mode
 pause_step() {
     [ "$IS_AUTO" -eq 1 ] && return 0
     printf "\n>>> [PAUSE] %s (Enter=continue, q=abort): " "$1"
     read -r a; case "$a" in q|Q) echo "Aborted."; exit 0 ;; esac
 }
 
+# Ask a binary confirmation question in interactive mode
 ask_yes_no() {
     [ "$IS_AUTO" -eq 1 ] && return 0
     printf "%s [Y/n]: " "$1"
     read -r a
-    case "$a" in n|N|no|NO|н|Н) return 1 ;; *) return 0 ;; esac
+    case "$a" in n|N|no|NO) return 1 ;; *) return 0 ;; esac
 }
 
+# Check whether a UDP port is already bound on the host
 port_busy() {
     local target_port="$1"
     if command -v ss >/dev/null 2>&1; then
@@ -133,6 +148,7 @@ port_busy() {
     '
 }
 
+# Download a remote file using curl or wget
 fetch_url() {
     local url="$1"
     local out="$2"
@@ -145,6 +161,7 @@ fetch_url() {
     return 1
 }
 
+# Apply extra AWG 2.0 parameters (S3, S4, I1) directly to the live interface
 apply_awg2_extra_params() {
     local bin="$1"
     local ifc="$2"
@@ -153,10 +170,11 @@ apply_awg2_extra_params() {
     [ -n "$AWG_I1" ] && "$bin" set "$ifc" i1 "$AWG_I1" 2>/dev/null || true
 }
 
+# Configure policy routing rules, TUN routes, namespace DNS, and DNS interception
 apply_phone_routing_and_dns() {
     ip rule add iif "$AWG_IFACE" lookup "$PHONE_RT_TABLE" priority 50 2>/dev/null || true
     if ip link show "$MIHOMO_TUN_IF" >/dev/null 2>&1; then
-        ip link set up dev "$MIHOMO_TUN_IF" 2>/dev/null || true
+        ip link set dev "$MIHOMO_TUN_IF" mtu "$AWG_MTU" up 2>/dev/null || true
         ip route replace default dev "$MIHOMO_TUN_IF" table "$PHONE_RT_TABLE" 2>/dev/null || true
         ip route replace default dev "$MIHOMO_TUN_IF" table "$NS_RT_TABLE" 2>/dev/null || true
     fi
@@ -169,6 +187,7 @@ apply_phone_routing_and_dns() {
     done
 }
 
+# Remove stale script-generated peer sections from /etc/config/wireguard
 sanitize_wireguard_config() {
     [ -f /etc/config/wireguard ] || return 0
     cp -f /etc/config/wireguard /tmp/wireguard.bak 2>/dev/null || true
@@ -180,6 +199,7 @@ sanitize_wireguard_config() {
     ' /etc/config/wireguard > /tmp/wireguard.clean && mv /tmp/wireguard.clean /etc/config/wireguard
 }
 
+# Write UCI peer entry and generate client configuration file(s)
 write_client_uci_and_conf() {
     local sec_id="$1"
     local gid="$2"
@@ -274,6 +294,7 @@ CLIENT_PEER
     fi
 }
 
+# Install required packages, verify AmneziaWG availability, and select a free UDP port
 echo "[1/12] Dependencies & AWG check..."
 opkg update >/dev/null 2>&1
 opkg install curl ca-bundle coreutils-nohup kmod-tun kmod-veth jq >/dev/null 2>&1
@@ -310,6 +331,7 @@ modprobe amneziawg 2>/dev/null || true
 modprobe veth 2>/dev/null || true
 sleep 1
 
+# Disable legacy standalone init script if present so netifd manages the interface
 if [ -f /etc/init.d/amneziawg ]; then
     /etc/init.d/amneziawg stop    2>/dev/null || true
     /etc/init.d/amneziawg disable 2>/dev/null || true
@@ -347,9 +369,11 @@ if port_busy "$WGS_PORT"; then
     fi
 fi
 
+# Create configuration and hotplug directories
 echo "[2/12] Preparing directories..."
 mkdir -p "$MIHOMO_DIR" "$AWG_DIR" /etc/hotplug.d/iface
 
+# Generate keypairs for main AWG interface and isolated namespace/router link
 echo "[3/12] Generating keys & reference configs..."
 SRV_PRIV=$(timeout 10 "$AWG_BIN" genkey)
 SRV_PUB=$(printf '%s\n' "$SRV_PRIV" | timeout 10 "$AWG_BIN" pubkey)
@@ -425,6 +449,7 @@ NS_RT_TABLE="$NS_RT_TABLE"
 NSENV
 chmod 600 "$AWG_DIR/ns_awg.env"
 
+# Configure main AmneziaWG interface in UCI and bring it up via netifd
 echo "[4/12] Bringing up $AWG_IFACE via netifd + AWG 2.0 extra params..."
 ifdown "$AWG_IFACE" >/dev/null 2>&1 || true
 ip link delete dev "$AWG_IFACE" 2>/dev/null || true
@@ -472,6 +497,7 @@ ACTUAL_PORT=$("$AWG_BIN" show "$AWG_IFACE" 2>/dev/null | awk '/listening port:/{
 [ -n "$ACTUAL_PORT" ] && [ "$ACTUAL_PORT" != "$WGS_PORT" ] && WGS_PORT="$ACTUAL_PORT"
 pause_step "$AWG_IFACE up"
 
+# Populate wireguard UCI group/peers and generate client profile files
 echo "[5/12] UI profiles & client configs..."
 sanitize_wireguard_config
 
@@ -482,7 +508,7 @@ uci set wireguard.group_9901.auth_type=0
 uci set "wireguard.group_9901.group_name=AWG2SUB"
 
 WAN_IP_TMP=$(ip -4 addr show "$WAN_IFACE" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)
-WAN_ENDPOINT_HOST="${WAN_IP_TMP:-<ВНЕШНИЙ_IP_ИЛИ_DDNS>}"
+WAN_ENDPOINT_HOST="${WAN_IP_TMP:-<EXTERNAL_IP_OR_DDNS>}"
 
 write_client_uci_and_conf "peer_9901" "9901" "phone" "$AWG_CLI_CIDR" "$CLI_PRIV" "$SRV_PUB" \
     "${LAN_IP}" "$WGS_PORT" "phone" "1" \
@@ -497,6 +523,7 @@ write_client_uci_and_conf "peer_9902" "9901" "router" "$AWG_RTR_CIDR" "$RTR_PRIV
 uci commit wireguard
 pause_step "UI + client configs ready"
 
+# Generate Mihomo configuration with TUN, fake-IP DNS, and subscription provider
 echo "[6/12] Writing Mihomo config.yaml..."
 rm -f "$MIHOMO_DIR"/*.dat "$MIHOMO_DIR"/country.mmdb 2>/dev/null || true
 
@@ -514,6 +541,7 @@ tun:
   enable: true
   stack: gvisor
   device: $MIHOMO_TUN_IF
+  mtu: $AWG_MTU
   auto-route: false
   auto-detect-interface: false
 
@@ -557,6 +585,7 @@ rules:
 - MATCH,PROXY
 YAML
 
+# Install Mihomo binary if missing, set up procd service, and install hotplug hooks
 echo "[7/12] Mihomo binary + init.d + hotplug..."
 if [ ! -x /usr/bin/mihomo ]; then
     MIHOMO_VER="v1.19.0"
@@ -591,11 +620,12 @@ chmod +x /etc/init.d/mihomo
 sleep 5
 
 if ip link show "$MIHOMO_TUN_IF" >/dev/null 2>&1; then
-    ip link set up dev "$MIHOMO_TUN_IF" 2>/dev/null || true
+    ip link set dev "$MIHOMO_TUN_IF" mtu "$AWG_MTU" up 2>/dev/null || true
 else
     echo "WARN: $MIHOMO_TUN_IF interface not appeared"
 fi
 
+# Hotplug script for main AWG interface events
 rm -f /etc/hotplug.d/iface/50-awg0-rule
 cat > "/etc/hotplug.d/iface/50-${AWG_IFACE}-rule" << HOTPLUG
 #!/bin/sh
@@ -604,7 +634,7 @@ case "\$ACTION" in
     ifup)
         ip rule add iif $AWG_IFACE lookup $PHONE_RT_TABLE priority 50 2>/dev/null || true
         if ip link show "$MIHOMO_TUN_IF" >/dev/null 2>&1; then
-            ip link set up dev "$MIHOMO_TUN_IF" 2>/dev/null || true
+            ip link set dev "$MIHOMO_TUN_IF" mtu "$AWG_MTU" up 2>/dev/null || true
             ip route replace default dev "$MIHOMO_TUN_IF" table $PHONE_RT_TABLE 2>/dev/null || true
             ip route replace default dev "$MIHOMO_TUN_IF" table $NS_RT_TABLE 2>/dev/null || true
         fi
@@ -626,6 +656,7 @@ esac
 HOTPLUG
 chmod +x "/etc/hotplug.d/iface/50-${AWG_IFACE}-rule"
 
+# Hotplug script to maintain return routes into the namespace for wgclient interfaces
 cat > /etc/hotplug.d/iface/51-awg-ns-wgclient << 'HOTPLUG_WGC'
 #!/bin/sh
 case "$INTERFACE" in
@@ -656,6 +687,7 @@ esac
 HOTPLUG_WGC
 chmod +x /etc/hotplug.d/iface/51-awg-ns-wgclient
 
+# Configure UCI routes/firewall zones and create the isolated namespace service
 echo "[8/12] Routing, firewall & ns_awg service..."
 cp -f /etc/config/firewall /tmp/firewall.bak 2>/dev/null || true
 
@@ -666,6 +698,7 @@ done
 uci set network.awg_mihomo_utun='interface'
 uci set network.awg_mihomo_utun.proto='none'
 uci set network.awg_mihomo_utun.device="$MIHOMO_TUN_IF"
+uci set network.awg_mihomo_utun.mtu="$AWG_MTU"
 uci set network.awg_mihomo_utun.auto='0'
 
 uci set network.awg_mihomo_rt_peer_main='route'
@@ -743,6 +776,7 @@ uci set firewall.awg_mihomo_allow_wan.enabled='1'
 
 uci commit firewall
 
+# Init script managing the isolated namespace, veth link, NAT, and namespace AWG peer
 cat > /etc/init.d/awg-ns << 'AWGNS'
 #!/bin/sh /etc/rc.common
 START=98
@@ -792,10 +826,10 @@ apply_ns_and_host() {
     ip link set "$VETH_NS" netns "$NS_NAME"
 
     ip addr add "${VETH_H_IP}/30" dev "$VETH_HOST" 2>/dev/null || true
-    ip link set dev "$VETH_HOST" up
+    ip link set dev "$VETH_HOST" mtu "$AWG_MTU" up
 
     ip netns exec "$NS_NAME" ip addr add "${VETH_N_IP}/30" dev "$VETH_NS" 2>/dev/null || true
-    ip netns exec "$NS_NAME" ip link set dev "$VETH_NS" up
+    ip netns exec "$NS_NAME" ip link set dev "$VETH_NS" mtu "$AWG_MTU" up
     ip netns exec "$NS_NAME" ip link set dev lo up
     ip netns exec "$NS_NAME" sh -c "printf 'nameserver %s\nsearch lan\n' \"$VETH_H_IP\" > /etc/resolv.conf" 2>/dev/null || true
     ip netns exec "$NS_NAME" sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
@@ -893,6 +927,7 @@ AWGNS
 chmod +x /etc/init.d/awg-ns
 /etc/init.d/awg-ns enable
 
+# Apply kernel network parameters, reload network/firewall, and start awg-ns
 echo "[9/12] sysctl, reload & start ns_awg..."
 for i in "$AWG_IFACE" "$MIHOMO_TUN_IF"; do
     sysctl -w net.ipv4.conf.$i.accept_local=1   >/dev/null 2>&1 || true
@@ -900,6 +935,8 @@ for i in "$AWG_IFACE" "$MIHOMO_TUN_IF"; do
     sysctl -w net.ipv4.conf.$i.route_localnet=1 >/dev/null 2>&1 || true
 done
 sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null 2>&1 || true
+sysctl -w net.core.rmem_max=2621440 >/dev/null 2>&1 || true
+sysctl -w net.core.wmem_max=2621440 >/dev/null 2>&1 || true
 
 touch /etc/sysctl.conf
 sed -i '/# BEGIN MIHOMO_SYSCTL/,/# END MIHOMO_SYSCTL/d' /etc/sysctl.conf
@@ -912,6 +949,8 @@ net.ipv4.conf.${AWG_IFACE}.route_localnet=1
 net.ipv4.conf.${MIHOMO_TUN_IF}.accept_local=1
 net.ipv4.conf.${MIHOMO_TUN_IF}.rp_filter=0
 net.ipv4.conf.${MIHOMO_TUN_IF}.route_localnet=1
+net.core.rmem_max=2621440
+net.core.wmem_max=2621440
 # END MIHOMO_SYSCTL
 SYSCTL
 
@@ -928,6 +967,7 @@ sleep 2
 /etc/init.d/awg-ns start
 sleep 2
 
+# Install metacubexd WebUI assets and refresh runtime tunnel/routing state
 echo "[10/12] WebUI..."
 rm -rf "$MIHOMO_DIR/ui" && mkdir -p "$MIHOMO_DIR/ui"
 UI_URL="https://github.com/MetaCubeX/metacubexd/releases/latest/download/compressed-dist.tgz"
@@ -935,7 +975,8 @@ if fetch_url "$UI_URL" /tmp/ui.tgz || \
    (command -v curl >/dev/null 2>&1 && curl -fsSL -x "http://127.0.0.1:${MIHOMO_MIXED_PORT}" --max-time 40 "$UI_URL" -o /tmp/ui.tgz); then
     tar -xzf /tmp/ui.tgz -C "$MIHOMO_DIR/ui" && rm -f /tmp/ui.tgz
     /etc/init.d/mihomo restart
-    sleep 3
+    sleep 4
+    INTERFACE="$AWG_IFACE" ACTION=ifup sh "/etc/hotplug.d/iface/50-${AWG_IFACE}-rule"
     apply_awg2_extra_params "$AWG_BIN" "$AWG_IFACE"
     apply_phone_routing_and_dns
     /etc/init.d/awg-ns restart
@@ -944,6 +985,7 @@ else
     echo "WARN: WebUI download failed"
 fi
 
+# Register modified paths in /etc/sysupgrade.conf and optionally display phone QR code
 echo "[11/12] Persistence & optional console QR..."
 touch /etc/sysupgrade.conf
 sed -i '\#^/etc/init.d/amneziawg$#d' /etc/sysupgrade.conf
@@ -962,6 +1004,7 @@ if [ "$IS_AUTO" -eq 0 ] && ask_yes_no "Print QR code for phone.conf in console?"
     fi
 fi
 
+# Run final status checks and print summary endpoints/paths
 echo "[12/12] Self-check..."
 PROXY_IP=$(timeout 15 curl -x "http://127.0.0.1:${MIHOMO_MIXED_PORT}" -4 -s https://api.ipify.org 2>/dev/null || echo "TIMEOUT")
 
@@ -972,3 +1015,5 @@ echo "  mihomo/tun: $(pgrep -f '/usr/bin/mihomo' >/dev/null && echo RUNNING || e
 echo "  proxy IP:   $PROXY_IP"
 echo "  WebUI:      http://${LAN_IP}:${MIHOMO_API_PORT}/ui/?hostname=${LAN_IP}&port=${MIHOMO_API_PORT}"
 echo "  configs:    $AWG_DIR/phone.conf | $AWG_DIR/phone-wan.conf | $AWG_DIR/router.conf"
+
+```
