@@ -1,0 +1,19 @@
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Local backups & generated router configs (never commit private keys)
+*.bak
+*.key
+*.conf
+*.env
+sub.yaml
+config.yaml
+*.tgz
+*.gz

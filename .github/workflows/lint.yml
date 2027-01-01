@@ -1,0 +1,30 @@
+name: Lint Shell Scripts
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  shell-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify LF line endings
+        run: |
+          if grep -rn $'\r' setup_awg_sub.sh uninstall_awg_sub.sh; then
+            echo "ERROR: CRLF line endings detected in shell scripts"
+            exit 1
+          fi
+
+      - name: POSIX sh syntax check
+        run: |
+          sh -n setup_awg_sub.sh
+          sh -n uninstall_awg_sub.sh
+
+      - name: Run ShellCheck (errors)
+        run: |
+          shellcheck -s sh -S error setup_awg_sub.sh uninstall_awg_sub.sh
